@@ -1,0 +1,15 @@
+[package]
+name = "flash-render"
+version = "0.1.0-dev"
+edition = "2021"
+publish = false
+default-run = "flash"
+
+[[bin]]
+name = "flash"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
