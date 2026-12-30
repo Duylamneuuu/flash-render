@@ -39,7 +39,8 @@ mod tests {
             let row = &buf[start..start + WIDTH * 4];
             let x = 144 * i / 23;
             assert_eq!(&row[x * 4..x * 4 + 4], &[255, 168, 38, 255]);
-            assert_eq!(row.as_chunks::<4>().0.iter().filter(|p| p[0] == 255).count(), 16);
+            let pixels = row.as_chunks::<4>().0;
+            assert_eq!(pixels.iter().filter(|p| p[0] == 255).count(), 16);
         }
     }
 }

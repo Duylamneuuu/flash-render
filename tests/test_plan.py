@@ -20,3 +20,10 @@ class Plan(unittest.TestCase):
                 reachable.add(card)
                 stack.extend(cards[card].deps)
         self.assertEqual(reachable, set(cards))
+
+    def test_scope(self):
+        from ship import narrow
+        paths = [".flash/done/1-text", "src/text.rs", "tests/text_lines.rs"]
+        self.assertTrue(narrow("1-text", "text", paths))
+        for other in ("src/cli.rs","Cargo.toml",".github/workflows/ci.yml","scripts/worker.py",".flash/done/1-cli"):
+            self.assertFalse(narrow("1-text", "text", paths+[other]))
