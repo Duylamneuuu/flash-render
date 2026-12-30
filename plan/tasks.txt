@@ -1,0 +1,96 @@
+#1 Primitives
+canvas|Add bounded RGBA8 frame allocation and pixel views|Reject zero and excessive dimensions without allocating. Check first and last pixel writes|
+geometry|Implement signed rectangles and viewport intersections|Cover negative origins, touching edges, very large coordinates and empty output|
+color|Parse hex colors and convert alpha representations|Round trip opaque RGB and alpha endpoints. Reject invalid hex without panics|
+motion|Implement frame clocks and linear keyframes|Check exact frame count at 24, 30 and 60 fps and both endpoints of a two-key track|
+scene|Define v1 scene types and JSON decoding|Load examples/demo.json and reject unknown node kinds with a field path|
+raster|Implement clipped rectangle and circle coverage spans|Check partially visible shapes, zero size and an offscreen circle against a small reference grid|
+blend|Implement straight RGBA source-over pixel math|Test transparent and opaque sources, zero-alpha output and a half-alpha reference|
+text|Create deterministic bitmap glyph metrics for diagnostic captions|Measure ASCII advances and line breaks. Document fallback for unsupported glyphs|
+image|Implement nearest-neighbor RGBA scaling and fit math|Compare a 2x2 corner pattern and aspect-preserving fit into a non-square target|
+encode|Build an FFmpeg raw RGBA command and validate export settings|Use argv only. Verify fps, pixel format, path with spaces and invalid frame sizes|
+cli|Parse render, frame and inspect arguments|Golden-test help, unknown flags and invalid frame indices without starting subprocesses|
+inspect|Define versioned JSON diagnostics and severity rules|Snapshot stable codes, node identifiers, field paths and suggested fixes|
+cache|Define frame-range dependency keys and invalidation rules|Changing a visible node invalidates its span. An unrelated span is reusable|
+parallel|Implement bounded ordered frame scheduling|Simulate out-of-order producers and a failed job. Prove no unordered or missing result|
+bench|Build a reproducible baseline for the bootstrap renderer|Record toolchain, dimensions, elapsed time, checksum and repeat count without speed claims|
+#2 First motion
+canvas|Add clipped row fills and crop blits|Check every edge against a slow reference including a fully offscreen crop|1-geometry
+geometry|Implement affine transforms and transformed bounds|Verify inverse round trips and explicit errors on singular transforms|
+color|Add deterministic sRGB and linear-light conversions|Check transfer function thresholds and all 256 grayscale values|
+motion|Support stepped and cubic easing curves|Verify monotonic time, flat tangents and duplicate-time policy|
+scene|Enforce scene limits, references and unique node IDs|Test oversized dimensions, malformed colors, duplicate IDs and invalid keyframes|1-color 1-motion
+raster|Render a validated moving rect scene into a real frame|Assert selected pixels and hashes at first, middle and last frame of demo.json|1-canvas 1-motion 1-color 1-scene 1-blend 1-geometry
+blend|Composite clipped RGBA rows with opacity|Compare rows against scalar source-over and guard destination boundaries|1-canvas
+text|Rasterize the diagnostic font with deterministic spacing|Golden-test two lines, unsupported characters and clipping on a tiny canvas|1-canvas
+image|Decode bounded PNG assets into RGBA frames|Test alpha, corrupt input, and excessive decoded dimensions before allocation|1-canvas
+encode|Stream frames to a managed FFmpeg child and finalize MP4|Probe a 12-frame sample. Propagate broken pipe and encoder exit status|1-canvas
+cli|Wire frame and render commands into flash|Run demo to PNG and playable MP4. Retain bootstrap command. Check bad input exit status|2-scene 2-raster 2-encode
+inspect|Report invalid scenes and predicted frame counts|Golden-test JSON for the example and three invalid examples|2-scene
+cache|Track dirty spans across additions, deletes and keyframe edits|Test removed layers and the two neighboring keyframe intervals|1-motion
+parallel|Build bounded multithreaded render callback executor|Require ordered frames with slow first frame, panic recovery and cancellation|
+bench|Add representative small, dense and motion-heavy scene fixtures|Validate every fixture and record reference pixel probes for each|2-scene
+#3 Composition
+scene|Add tagged circle, image, text and group nodes to v1|Keep v1 rect fixtures working. Test nested groups and depth limits|
+canvas|Support compositing subviews and scratch buffers|Demonstrate safe buffer reuse with no previous-frame pixels left behind|2-blend
+geometry|Propagate transforms and clip boxes through groups|Prove child clipping and conservative bounds on rotated fixtures|3-scene
+color|Implement configurable ramp stops and alpha interpolation|Validate endpoint colors, sorted stops and a known linear-light midpoint|
+motion|Evaluate group-local timelines, offsets and repeat ranges|Test nested delay, final partial cycle and zero duration|
+blend|Add isolated group opacity and multiply mode|Compare overlapping semi-transparent shapes against reference pixels|3-canvas
+text|Implement wrapping, alignment and text bounds|Cover long words, explicit newlines and empty text against metrics|3-scene
+image|Resolve relative assets under a project root and cache decoded pixels|Reject absolute and escaping paths. Test shared asset decoded once|3-scene
+encode|Add transparent PNG frame sequence export|Round-trip alpha and ensure partial failure leaves no false success|
+raster|Compose nested nodes, sprites and captions in painter order|Render a layered example with occlusion, clipping and time offsets|3-geometry 3-motion 3-blend 3-text 3-image 3-color
+inspect|Detect clipped content and missing assets with frame indices|Test intentionally cropped and accidentally missing objects|3-geometry 3-text 3-image
+cli|Expose inspect JSON, sequence export and asset root|Exercise CLI with a layered scene, missing input and spaces in filenames|3-raster 3-inspect 3-encode
+cache|Include asset bytes and renderer version in cache identity|Replace a same-name PNG and prove the cache misses|3-image
+parallel|Integrate frame workers with ordered encoder input|Compare decoded frame hashes with serial output at 1, 2 and 4 threads|2-raster 2-encode
+bench|Measure the complete CLI on layered scenes|Report cold and warm timings separately and verify the decoded frame count|3-cli
+#4 Incremental builds
+canvas|Add bounded reusable tile storage|Track peak live bytes and verify repeated borrow and release across odd image sizes|
+geometry|Compute dirty regions for transformed moving nodes|Cover previous and current bounds with no missing pixels on rotation|
+color|Cache repeated ramp sampling with a bounded table|Measure against scalar reference and document largest channel error|
+motion|Find time spans affected by moving a keyframe|Account for repeats and prove changed samples never fall outside returned spans|
+scene|Implement stable per-layer fingerprints and scene diffs|Whitespace changes must do nothing while reordering blended layers changes the affected set|
+raster|Add optional reuse of static background layers|Compare frame hashes with reuse disabled for moving and overlapping nodes|4-geometry 4-scene
+blend|Add transparent and opaque fast paths for tiles|Verify byte equivalence across mixed alpha rows and tile boundaries|4-canvas
+text|Cache laid-out glyph runs with proper invalidation|Changing size or text invalidates a run, translation preserves its metrics|
+image|Reuse scaled assets with a byte limit|Test eviction, asset replacement and stable results on repeated frames|
+encode|Add atomic lossless frame cache IO|Reject truncated entries, recover after interruption and preserve known good files|
+cache|Connect dirty spans to a versioned disk render cache|Compare full vs cached frames after edits, including deleted inputs and corrupted entries|4-scene 4-motion 4-encode 4-raster
+parallel|Schedule only missing frames with backpressure|Verify zero wasted render calls on complete cache hit and ordered mixed results|4-cache
+inspect|Explain cache invalidation per frame range|Report reason, asset and expected hits for a one-caption edit|4-cache
+cli|Wire explicit cache directory, job count and cache stats into render|Two successive CLI runs must report reuse and match the uncached decoded video|4-parallel 4-inspect
+bench|Benchmark a one-caption change against a full export|Report reused and rendered frame counts alongside total time including encode|4-cli
+#5 Agent workflow
+canvas|Add safe memory estimates and fail-fast allocation errors|Reject a scene over the configured budget before spawning workers|
+geometry|Add geometry debug overlay output|Check guide coordinates against bounds of a nested transformed shape|
+color|Measure rendered contrast between solid foreground and background|Validate known black-white and equal-color pairs, flag unknown transparency|
+motion|Export timeline cue points for preview selection|Always include start and last frame and deduplicate coincident cues|
+scene|Publish a JSON schema and compatibility fixtures for v1|All positive fixtures parse and all negative fixtures yield a stable diagnostic|
+raster|Generate contact sheets from sampled frames|Prove each cell matches the chosen frame and test non-square counts|5-motion
+blend|Benchmark dense overlapping layers and optimize the measured bottleneck|Keep reference blend tests and report before and after cost on identical inputs|
+text|Expose unsupported glyph and overflow diagnostics to callers|Report missing characters with node IDs and test realistic UTF-8 input|
+image|Implement bounded preview downsampling|Verify dimensions, transparent edges and a checkerboard fixture|
+encode|Provide encoder capability probing and actionable errors|Exercise missing FFmpeg and unavailable codec without hanging|
+cache|Add bounded cache eviction and session-specific namespaces|Only evict owned cache entries and verify recovery after stale partial writes|
+parallel|Respect a configurable working-memory limit for workers|Test one-frame budgets, oversubscription and bounded pending frames|5-canvas
+inspect|Add text, contrast and memory checks to lint reports|Emit machine-readable warnings and fixes for an intentionally flawed fixture|5-text 5-color 5-canvas
+cli|Expose preview, lint and machine-readable command help|Script validate, repair fixture, preview and export in an agent smoke test|5-inspect 5-raster 5-encode 5-parallel
+bench|Package an offline coding-agent skill and deterministic example prompts|Verify all documented commands in a clean folder and capture actual JSON diagnostics|5-cli
+#6 Release candidate
+canvas|Audit frame allocation and maximum resolution behavior|Test overflow inputs and document peak working set on three reference sizes|
+geometry|Run seeded transform and clipping invariants|Publish reproducible seed and minimized regression inputs for deviations|
+color|Lock reference color fixtures and document blending assumptions|Report worst round-trip error and include transparent and near-black samples|
+motion|Verify timing over long sequences without storing the entire movie|Check the final timestamp after ten minutes at 24, 30 and 60 fps|
+scene|Exercise malformed input and document compatibility|Run a deterministic mutation corpus with bounded nesting and no panics|
+raster|Ship a small deterministic showcase with golden frame checks|Verify first, middle and last frame plus pixel probes in two aspect ratios|5-scene
+blend|Cross-check all compositing modes against a slow independent implementation|Document rounding tolerance and replay a fixed corpus|
+text|Document the font support boundary and ship caption regression samples|Check all documented characters and graceful fallback for unsupported strings|
+image|Finalize alpha, image import and scaling fixtures|Validate decode to export, corrupt files and resource-limit errors|
+encode|Verify playable MP4 on supported FFmpeg versions|Probe duration, dimensions and decoded frames. Document external dependencies|
+cache|Run differential tests of cached versus fresh renders|Require identical raw frames over a seeded sequence of 100 small edits|
+parallel|Stress cancellation, repeated runs and max inflight jobs|Show no lost frames, orphaned subprocesses or job leaks in bounded tests|
+inspect|Freeze the diagnostic schema and write a troubleshooting guide|Validate every published error example with an executable fixture|
+cli|Prepare local release packaging and a clean-install smoke test|Build archive, check help, lint and render from an empty directory. Do not publish|6-raster 6-encode 6-inspect
+bench|Produce a reproducible v0.1 release report with measured limits|Include size, wall time, RSS, reproducible commands, coverage gaps and remaining risks|6-cli 6-canvas 6-geometry 6-color 6-motion 6-scene 6-blend 6-text 6-image 6-cache 6-parallel
