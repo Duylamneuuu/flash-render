@@ -65,3 +65,21 @@ class Worker(unittest.TestCase):
             self.assertEqual(json.loads(call("base","status"))[keys[0]],"done")
             call(1,"block")
             self.assertEqual(json.loads(call("base","status"))[keys[1]],"blocked")
+            # Age one worker's last push, recover the exact tip in a different clone,
+            # then verify that the old worker can no longer advance the remote.
+            prior = root/"2"
+            run(prior,"git","commit","--allow-empty","-m","work in progress")
+            env["GIT_COMMITTER_DATE"]="2020-01-01T00:00:00Z"
+            run(prior,"git","commit","--allow-empty","-m","checkpoint")
+            del env["GIT_COMMITTER_DATE"]
+            saved = run(prior,"git","rev-parse","HEAD").strip()
+            call(2,"push")
+            recovered = json.loads(call("base","claim"))
+            self.assertEqual(recovered["card"],keys[2])
+            self.assertTrue(recovered["recovered"])
+            self.assertEqual(run(base,"git","rev-parse","HEAD^").strip(),saved)
+            old = subprocess.run([sys.executable,"-c",
+                "import sys;sys.path.insert(0,'scripts');import worker;worker.END=float('inf');worker.main()",
+                "push"],env=env,cwd=prior,text=True,capture_output=True)
+            self.assertNotEqual(old.returncode,0)
+            self.assertIn("Claim lost",old.stderr)
