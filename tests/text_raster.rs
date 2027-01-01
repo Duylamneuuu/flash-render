@@ -114,3 +114,10 @@ fn empty_and_fully_offscreen_text_are_bounded_noops() {
     assert_eq!(offscreen.pixels_written, 0);
     assert!(frame.bytes().iter().all(|byte| *byte == 0));
 }
+
+#[test]
+fn confusable_ascii_pairs_have_distinct_bitmaps() {
+    assert_ne!(glyph_bitmap('('), glyph_bitmap('{'));
+    assert_ne!(glyph_bitmap(')'), glyph_bitmap('}'));
+    assert_ne!(glyph_bitmap('l'), glyph_bitmap('|'));
+}
