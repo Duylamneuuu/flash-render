@@ -17,3 +17,10 @@ Bốn phiên A, B, C, D ngang quyền dùng Ubuntu mặc định và Free. Mỗi
 - Phiên mất kết nối để lại nhánh cũ. Sau 3 giờ kể từ commit gần nhất, nhánh được đánh dấu recover. Một worker mới nhận tiếp bằng cùng lệnh claim. Code chưa push không thể khôi phục qua GitHub.
 - Công việc blocked cần chủ repo xử lý. Khi đầu nhánh không còn commit [blocked], worker có thể tiếp tục sau thời gian chờ. Không xóa nhánh chưa merge. Nếu có PR hoàn chỉnh đang chờ, ưu tiên xét PR trước khi cho worker quay lại.
 - Tùy chọn --land chỉ dành cho worker tin cậy được phép merge. Đây là quy ước vận hành và kiểm tra phía client, không thay thế quyền GitHub hay branch protection.
+## FLASH Worker cloud
+
+For a card explicitly assigned to the cloud PR path, finish and push via worker.py, then submit the official issue number, card and exact head to the owner. Do not use ship.py on that path. The owner can dispatch from main with:
+
+    gh workflow run flash-cloud.yml --ref main -f card=2-canvas -f issue=16 -f head=<full-sha>
+
+The App opens the PR only after checking main, scope, marker and issue. FLASH CI completion triggers review checks on App PRs only. A missing or old bot review, unresolved discussion, failed check, paused queue, stale base or unknown state leaves the PR open. Inspect the workflow summary and fix on the same branch. For a late review, re-dispatch on the same head. Never send keys to sessions or use a paid fallback.
