@@ -187,3 +187,155 @@ pub fn composite_row_mode_clipped(
     }
     Ok((end - first) as usize)
 }
+
+fn exact_len(width: u32, height: u32, field: &str) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("{field} tile dimensions must be greater than zero"));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| format!("{field} tile pixels overflowed"))?;
+    if pixels > i32::MAX as u64 {
+        return Err(format!(
+            "{field} tile pixels {pixels} exceeds maximum i32::MAX"
+        ));
+    }
+    usize::try_from(pixels)
+        .ok()
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| format!("{field} tile byte size overflowed usize"))
+}
+
+fn validate_tile_bytes(
+    destination: &[u8],
+    source: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<usize, String> {
+    let expected = exact_len(width, height, "tile")?;
+    if destination.len() != expected {
+        return Err(format!(
+            "destination tile byte length {} does not equal expected {expected}",
+            destination.len()
+        ));
+    }
+    if source.len() != expected {
+        return Err(format!(
+            "source tile byte length {} does not equal expected {expected}",
+            source.len()
+        ));
+    }
+    Ok(expected)
+}
+
+fn transparent_destination_needs_canonical_black(dst: &[u8]) -> bool {
+    dst[3] == 0 && (dst[0] != 0 || dst[1] != 0 || dst[2] != 0)
+}
+
+/// Composite one equally sized tightly packed tile row with transparent and
+/// opaque fast paths.
+///
+/// The row fast paths preserve exact scalar semantics:
+///
+/// - a source pixel whose opacity-scaled alpha is zero writes nothing, except
+///   that a non-canonical transparent destination pixel is zeroed just as the
+///   scalar result would be;
+/// - a fully opaque source pixel copies directly only for source-over with
+///   full opacity;
+/// - a visible source over a transparent destination copies source color with
+///   its scaled alpha for every blend mode;
+/// - all other pixels use [`blend`] exactly.
+///
+/// Both rows must have the same byte length, a multiple of four. Validation
+/// errors are returned before any writes. Returns the number of row pixels.
+pub fn composite_tile_row(
+    destination: &mut [u8],
+    source: &[u8],
+    opacity: u8,
+    mode: BlendMode,
+) -> Result<usize, String> {
+    let source_pixels = row_pixels(source, "source")?;
+    row_pixels(destination, "destination")?;
+    if destination.len() != source.len() {
+        return Err(format!(
+            "destination tile row byte length {} does not equal source byte length {}",
+            destination.len(),
+            source.len()
+        ));
+    }
+    if source_pixels == 0 {
+        return Ok(0);
+    }
+
+    if mode == BlendMode::SourceOver
+        && opacity == 255
+        && source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255)
+    {
+        destination.copy_from_slice(source);
+        return Ok(source_pixels);
+    }
+
+    for pixel in 0..source_pixels {
+        let index = pixel * 4;
+        let mut src = [0; 4];
+        src.copy_from_slice(&source[index..index + 4]);
+        src[3] = scale_opacity(src[3], opacity);
+        let dst = &mut destination[index..index + 4];
+
+        if src[3] == 0 {
+            if transparent_destination_needs_canonical_black(dst) {
+                dst.fill(0);
+            }
+            continue;
+        }
+        if mode == BlendMode::SourceOver && src[3] == 255 {
+            dst.copy_from_slice(&src);
+            continue;
+        }
+        if dst[3] == 0 {
+            dst.copy_from_slice(&src);
+            continue;
+        }
+
+        let mut scalar_dst = [0; 4];
+        scalar_dst.copy_from_slice(dst);
+        let out = blend(mode, src, scalar_dst);
+        dst.copy_from_slice(&out);
+    }
+    Ok(source_pixels)
+}
+
+/// Composite two equally sized tightly packed tiles row by row.
+///
+/// Dimensions are logical tile dimensions and both byte slices must exactly
+/// match `width * height * 4`. Rows use [`composite_tile_row`], so transparent
+/// and opaque fast paths are byte-equivalent to scalar composition across odd
+/// tile widths and row boundaries. Validation errors are returned before any
+/// writes. Returns the number of tile pixels processed.
+pub fn composite_tile(
+    destination: &mut [u8],
+    source: &[u8],
+    width: u32,
+    height: u32,
+    opacity: u8,
+    mode: BlendMode,
+) -> Result<usize, String> {
+    validate_tile_bytes(destination, source, width, height)?;
+    let row_len = width as usize * 4;
+    for row in 0..height as usize {
+        let start = row * row_len;
+        let end = start + row_len;
+        composite_tile_row(
+            &mut destination[start..end],
+            &source[start..end],
+            opacity,
+            mode,
+        )?;
+    }
+    usize::try_from(u64::from(width) * u64::from(height))
+        .map_err(|_| "tile pixel count overflowed usize".to_string())
+}
