@@ -155,6 +155,9 @@ pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
     if frame >= keys[keys.len() - 1].0 {
         return Ok(keys[keys.len() - 1].1);
     }
+    if let Some((_, value)) = keys.iter().find(|(key_frame, _)| *key_frame == frame) {
+        return Ok(*value);
+    }
 
     let next = segment_index(keys, frame).expect("frame is inside the key span");
     let (start_frame, start_value) = keys[next - 1];
@@ -184,6 +187,9 @@ pub fn snap_rect_origin_track(keys: &[(u32, f64)], frame: u32) -> Result<i32, St
     }
     if frame >= keys[keys.len() - 1].0 {
         return snap_rect_origin(keys[keys.len() - 1].1);
+    }
+    if let Some((_, value)) = keys.iter().find(|(key_frame, _)| *key_frame == frame) {
+        return snap_rect_origin(*value);
     }
 
     let next = segment_index(keys, frame).expect("frame is inside the key span");

@@ -75,6 +75,13 @@ fn rect_origin_snapping_rounds_down_and_rejects_unrepresentable_values() {
 }
 
 #[test]
+fn interior_keyframe_returns_stored_value_exactly() {
+    let keys = [(0, 0.0), (3, 0.1), (6, 0.2)];
+    assert_eq!(sample(&keys, 3).unwrap(), 0.1);
+    assert_eq!(snap_rect_origin_track(&keys, 3).unwrap(), 0);
+}
+
+#[test]
 fn integer_keyframe_sample_stays_exact_at_regression_point() {
     let keys = [(0, 1.0), (3, 25.0)];
     let value = sample(&keys, 1).unwrap();
