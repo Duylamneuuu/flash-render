@@ -1,4 +1,6 @@
-use flash_render::cache::{subtract_ranges, CacheKey, FrameRange, NodeDependency};
+use flash_render::cache::{
+    keyframe_value_edit_span, subtract_ranges, CacheKey, FrameRange, NodeDependency,
+};
 
 fn range(start: u32, end: u32) -> FrameRange {
     FrameRange::new(start, end).unwrap()
@@ -135,4 +137,73 @@ fn subtract_ranges_handles_touching_and_covering_spans() {
         tuple_ranges(&subtract_ranges(range(0, 10), &[range(3, 6)])),
         vec![(0, 3), (6, 10)]
     );
+}
+
+#[test]
+fn interior_keyframe_edit_dirty_span_covers_exactly_two_neighboring_intervals() {
+    let keys = [(0, 10.0), (10, 20.0), (20, 30.0)];
+    let dirty = keyframe_value_edit_span(&keys, 10, 30).unwrap();
+    assert_eq!((dirty.start(), dirty.end()), (1, 20));
+    assert_eq!(
+        tuple_ranges(&subtract_ranges(range(0, 30), &[dirty])),
+        vec![(0, 1), (20, 30)],
+        "unchanged endpoint frames and unrelated frames remain reusable"
+    );
+}
+
+#[test]
+fn boundary_keyframe_edits_include_clamped_timeline_tails() {
+    let keys = [(4, 10.0), (10, 20.0), (16, 30.0)];
+    let first = keyframe_value_edit_span(&keys, 4, 24).unwrap();
+    assert_eq!((first.start(), first.end()), (0, 10));
+    let last = keyframe_value_edit_span(&keys, 16, 24).unwrap();
+    assert_eq!((last.start(), last.end()), (11, 24));
+    let single = keyframe_value_edit_span(&[(7, 1.0)], 7, 24).unwrap();
+    assert_eq!((single.start(), single.end()), (0, 24));
+}
+
+#[test]
+fn adjacent_keyframe_boundary_edit_dirties_only_the_edited_frame() {
+    let keys = [(0, 0.0), (1, 1.0), (2, 2.0)];
+    let dirty = keyframe_value_edit_span(&keys, 1, 10).unwrap();
+    assert_eq!((dirty.start(), dirty.end()), (1, 2));
+}
+
+#[test]
+fn keyframe_dirty_span_clips_to_node_active_frames() {
+    let keys = [(0, 0.0), (10, 1.0), (20, 2.0)];
+    let visible = node("caption", 1, 15, 25);
+    let dirty = visible.keyframe_value_dirty_span(&keys, 10, 30).unwrap();
+    assert_eq!(
+        tuple_ranges(dirty.as_slice()),
+        vec![(15, 20)],
+        "frame 20 keeps the unchanged next key value"
+    );
+    let inactive = node("caption", 1, 20, 30);
+    assert_eq!(
+        inactive.keyframe_value_dirty_span(&keys, 10, 30).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn keyframe_edit_span_rejects_invalid_tracks_and_unknown_keys() {
+    assert!(keyframe_value_edit_span(&[(0, 0.0)], 0, 0)
+        .unwrap_err()
+        .contains("timeline"));
+    assert!(keyframe_value_edit_span(&[], 0, 10)
+        .unwrap_err()
+        .contains("non-empty"));
+    assert!(keyframe_value_edit_span(&[(0, 0.0), (0, 1.0)], 0, 10)
+        .unwrap_err()
+        .contains("greater"));
+    assert!(keyframe_value_edit_span(&[(10, 0.0)], 10, 10)
+        .unwrap_err()
+        .contains("outside"));
+    assert!(keyframe_value_edit_span(&[(0, f64::NAN)], 0, 10)
+        .unwrap_err()
+        .contains("finite"));
+    assert!(keyframe_value_edit_span(&[(0, 0.0), (10, 1.0)], 5, 20)
+        .unwrap_err()
+        .contains("not present"));
 }
