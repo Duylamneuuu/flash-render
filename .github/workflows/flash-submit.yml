@@ -1,0 +1,19 @@
+name: FLASH submit
+on:
+  push:
+    branches: ["flash/**"]
+    paths: [".flash/done/**"]
+permissions: {}
+jobs:
+  signal:
+    if: >-
+      github.repository == 'Duylamneuuu/flash-render' &&
+      github.event.repository.visibility == 'public' &&
+      github.actor_id == '241148414' &&
+      github.event.created == false &&
+      github.event.forced == false &&
+      startsWith(github.event.head_commit.message, 'Record completion of ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo 'Finished branch submitted for verification on main.'
