@@ -113,10 +113,12 @@ impl SteppedEasing {
         if time == 1.0 {
             return Ok(1.0);
         }
-        let position = (time * f64::from(self.steps)).floor();
+        let position = scaled_interval(time, self.steps);
+        let scale = f64::from(self.steps);
+        let position = f64::from(position);
         let value = match self.position {
-            StepPosition::JumpEnd => position / f64::from(self.steps),
-            StepPosition::JumpStart => (position + 1.0) / f64::from(self.steps),
+            StepPosition::JumpEnd => position / scale,
+            StepPosition::JumpStart => (position + 1.0) / scale,
         };
         Ok(value.min(1.0))
     }
@@ -162,9 +164,10 @@ impl CubicBezierEasing {
         (self.x1, self.y1, self.x2, self.y2)
     }
 
-    /// Evaluate at normalized input time `time`. The inversion uses a
-    /// deterministic Newton iteration with a bisection fallback, then samples
-    /// the output curve at the solved curve parameter.
+    /// Evaluate at normalized input time `time`. The inversion bisects the
+    /// monotonic time coordinate to the representable parameter precision,
+    /// then samples the output curve at the solved curve parameter. This is
+    /// deliberately stable near flat horizontal tangents.
     pub fn sample01(&self, time: f64) -> Result<f64, String> {
         validate_unit_time(time)?;
         if time == 0.0 {
@@ -183,35 +186,17 @@ impl CubicBezierEasing {
     }
 
     fn solve_parameter(&self, time: f64) -> f64 {
-        let mut parameter = time;
-        for _ in 0..8 {
-            let error = cubic_at(self.x1, self.x2, parameter) - time;
-            if error.abs() < 1e-10 {
-                return parameter;
-            }
-            let slope = cubic_derivative(self.x1, self.x2, parameter);
-            if slope.abs() < 1e-10 {
-                break;
-            }
-            parameter = (parameter - error / slope).clamp(0.0, 1.0);
-        }
-
         let mut low = 0.0;
         let mut high = 1.0;
-        let mut parameter = time;
-        for _ in 0..48 {
-            let value = cubic_at(self.x1, self.x2, parameter);
-            if (value - time).abs() < 1e-12 {
-                break;
-            }
-            if value < time {
+        for _ in 0..64 {
+            let parameter = (low + high) / 2.0;
+            if cubic_at(self.x1, self.x2, parameter) < time {
                 low = parameter;
             } else {
                 high = parameter;
             }
-            parameter = (low + high) / 2.0;
         }
-        parameter
+        (low + high) / 2.0
     }
 }
 
@@ -237,6 +222,23 @@ impl Easing {
     }
 }
 
+fn scaled_interval(time: f64, steps: u32) -> u32 {
+    let scale = f64::from(steps);
+    let mut index = (time * scale).floor() as i64;
+    for _ in 0..4 {
+        if index > 0 && time < index as f64 / scale {
+            index -= 1;
+            continue;
+        }
+        if index < i64::from(steps) && time >= (index + 1) as f64 / scale {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    index.clamp(0, i64::from(steps) - 1) as u32
+}
+
 fn validate_unit_time(time: f64) -> Result<(), String> {
     if !time.is_finite() || !(0.0..=1.0).contains(&time) {
         return Err("normalized easing time must be finite and inside 0..=1".to_string());
@@ -247,11 +249,6 @@ fn validate_unit_time(time: f64) -> Result<(), String> {
 fn cubic_at(a1: f64, a2: f64, t: f64) -> f64 {
     let inverse = 1.0 - t;
     3.0 * inverse * inverse * t * a1 + 3.0 * inverse * t * t * a2 + t * t * t
-}
-
-fn cubic_derivative(a1: f64, a2: f64, t: f64) -> f64 {
-    let inverse = 1.0 - t;
-    3.0 * inverse * inverse * a1 + 6.0 * inverse * t * (a2 - a1) + 3.0 * t * t * (1.0 - a2)
 }
 
 fn validate_keys(keys: &[(u32, f64)]) -> Result<(), String> {

@@ -104,6 +104,40 @@ fn cubic_rejects_nonmonotonic_time_controls_and_invalid_input() {
 }
 
 #[test]
+fn step_boundaries_survive_product_rounding_at_exact_and_neighbor_times() {
+    let end = SteppedEasing::new(22, StepPosition::JumpEnd).unwrap();
+    let start = SteppedEasing::new(22, StepPosition::JumpStart).unwrap();
+    let exact: f64 = 15.0 / 22.0;
+    let below = f64::from_bits(exact.to_bits() - 1);
+    assert_close(end.sample01(exact).unwrap(), 15.0 / 22.0);
+    assert_close(start.sample01(exact).unwrap(), 16.0 / 22.0);
+    assert_close(end.sample01(below).unwrap(), 14.0 / 22.0);
+    assert_close(start.sample01(below).unwrap(), 15.0 / 22.0);
+
+    let end6 = SteppedEasing::new(6, StepPosition::JumpEnd).unwrap();
+    let start6 = SteppedEasing::new(6, StepPosition::JumpStart).unwrap();
+    let exact6 = 5.0 / 6.0;
+    let below6 = 0.8333333333333333;
+    assert!(below6 < exact6);
+    assert_close(end6.sample01(exact6).unwrap(), 5.0 / 6.0);
+    assert_close(start6.sample01(exact6).unwrap(), 1.0);
+    assert_close(end6.sample01(below6).unwrap(), 4.0 / 6.0);
+    assert_close(start6.sample01(below6).unwrap(), 5.0 / 6.0);
+}
+
+#[test]
+fn cubic_inverse_stays_accurate_near_flat_horizontal_tangent() {
+    let curve = CubicBezierEasing::new(1.0, 1.0 / 3.0, 1e-10, 2.0 / 3.0).unwrap();
+    for (time, expected) in [
+        (0.001, 0.0003335558027988262),
+        (0.5, 0.49978917142283796),
+        (0.999, 0.9996664441971677),
+    ] {
+        assert_close(curve.sample01(time).unwrap(), expected);
+    }
+}
+
+#[test]
 fn easing_enum_dispatches_linear_stepped_and_cubic_curves() {
     assert_eq!(Easing::Linear.sample01(0.25).unwrap(), 0.25);
     let stepped = Easing::Stepped(SteppedEasing::new(2, StepPosition::JumpEnd).unwrap());
