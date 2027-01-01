@@ -126,6 +126,13 @@ fn step_boundaries_survive_product_rounding_at_exact_and_neighbor_times() {
 }
 
 #[test]
+fn cubic_stationary_midpoint_uses_exact_centered_inverse() {
+    let curve = CubicBezierEasing::new(1.0, 1.0 / 3.0, 0.0, 2.0 / 3.0).unwrap();
+    assert_eq!(curve.sample01(0.5).unwrap(), 0.5);
+    assert_close(curve.sample01(0.500000000001).unwrap(), 0.5000629955879643);
+}
+
+#[test]
 fn cubic_inverse_stays_accurate_near_flat_horizontal_tangent() {
     let curve = CubicBezierEasing::new(1.0, 1.0 / 3.0, 1e-10, 2.0 / 3.0).unwrap();
     for (time, expected) in [

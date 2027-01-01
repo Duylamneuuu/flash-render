@@ -186,6 +186,9 @@ impl CubicBezierEasing {
     }
 
     fn solve_parameter(&self, time: f64) -> f64 {
+        if self.x1 == 1.0 && self.x2 == 0.0 {
+            return 0.5 + ((time - 0.5) / 4.0).cbrt();
+        }
         let mut low = 0.0;
         let mut high = 1.0;
         for _ in 0..64 {
