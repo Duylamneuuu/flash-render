@@ -8,9 +8,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum width or height accepted for one raw frame.
 pub const MAX_AXIS: u32 = 8192;
@@ -418,6 +419,238 @@ impl Drop for PngSequenceExport {
             cleanup_png_staging(&staging_root, self.frames_written);
         }
     }
+}
+
+static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomic lossless storage for individual RGBA8 frame cache entries.
+///
+/// Entries are indexed PNG files in one explicit existing cache directory.
+/// PNG is lossless for the tightly packed straight RGBA8 data used by the
+/// renderer, and its chunk checksums make truncated or corrupted entries fail
+/// during decoding. A write encodes and synchronizes a unique hidden temporary
+/// file in the same directory, then publishes it with one rename. A failure
+/// before that rename cannot modify a previously published good entry; a
+/// process interruption can leave only reserved `.frame-*.tmp-*` files, which
+/// [`LosslessFrameCache::recover_interrupted`] removes without touching final
+/// entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LosslessFrameCache {
+    width: u32,
+    height: u32,
+    cache_root: PathBuf,
+}
+
+impl LosslessFrameCache {
+    /// Open an explicit existing cache directory for frames of one exact size.
+    pub fn new(
+        width: u32,
+        height: u32,
+        cache_root: impl Into<PathBuf>,
+    ) -> Result<LosslessFrameCache, String> {
+        validate_frame_dimensions(width, height)?;
+        let cache_root = cache_root.into();
+        validate_output_root(&cache_root)?;
+        Ok(LosslessFrameCache {
+            width,
+            height,
+            cache_root,
+        })
+    }
+
+    /// Frame width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Explicit cache directory containing final entries.
+    pub fn cache_root(&self) -> &Path {
+        &self.cache_root
+    }
+
+    /// Byte length of one tightly packed RGBA8 frame.
+    pub fn frame_byte_len(&self) -> usize {
+        self.width as usize * self.height as usize * BYTES_PER_PIXEL
+    }
+
+    /// Stable final path for one frame index. This does not touch the file system.
+    pub fn entry_path(&self, index: u32) -> PathBuf {
+        self.cache_root.join(format!("frame-{index:06}.png"))
+    }
+
+    /// Atomically write one lossless frame entry and return its final path.
+    ///
+    /// `frame` must have exactly [`LosslessFrameCache::frame_byte_len`] bytes;
+    /// wrong-sized input is rejected before touching the cache. If a complete
+    /// valid entry already exists it is replaced only after the replacement is
+    /// fully encoded and synchronized. An error while creating, encoding or
+    /// publishing the temporary file preserves that existing entry.
+    pub fn write_frame(&self, index: u32, frame: &[u8]) -> Result<PathBuf, String> {
+        let expected = self.frame_byte_len();
+        if frame.len() != expected {
+            return Err(format!(
+                "cache frame byte length {} does not match expected {expected}",
+                frame.len()
+            ));
+        }
+        let final_path = self.entry_path(index);
+        let counter = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self.cache_root.join(format!(
+            ".frame-{index:06}.png.tmp-{}-{counter}",
+            std::process::id()
+        ));
+        write_png_file(self.width, self.height, frame, &temp_path).map_err(|error| {
+            format!(
+                "failed to write temporary cache entry {}: {error}",
+                temp_path.display()
+            )
+        })?;
+        if let Err(error) = fs::rename(&temp_path, &final_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!(
+                "failed to publish cache entry {}: {error}",
+                final_path.display()
+            ));
+        }
+        fs::File::open(&self.cache_root)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                format!(
+                    "failed to synchronize cache directory {}: {error}",
+                    self.cache_root.display()
+                )
+            })?;
+        Ok(final_path)
+    }
+
+    /// Read and losslessly decode one published frame entry.
+    ///
+    /// The PNG must encode exactly this cache's width, height, RGBA8 color
+    /// type and byte length. Truncation, checksum failure, wrong dimensions
+    /// and unsupported color data are errors; the malformed file is left in
+    /// place for the cache owner to inspect or replace.
+    pub fn read_frame(&self, index: u32) -> Result<Vec<u8>, String> {
+        let path = self.entry_path(index);
+        let file = fs::File::open(&path)
+            .map_err(|error| format!("failed to open cache entry {}: {error}", path.display()))?;
+        decode_png_frame(self.width, self.height, file)
+            .map_err(|error| format!("invalid cache entry {}: {error}", path.display()))
+    }
+
+    /// Remove reserved temporary files left by interrupted writes.
+    ///
+    /// Only regular files and symlinks whose names are inside this cache's
+    /// reserved `.frame-*.tmp-*` namespace are removed. Final `frame-*.png`
+    /// entries, unrelated files and directories are never touched. Returns the
+    /// number of temporary entries removed.
+    pub fn recover_interrupted(&self) -> Result<usize, String> {
+        let mut recovered = 0;
+        let entries = fs::read_dir(&self.cache_root).map_err(|error| {
+            format!(
+                "failed to scan cache directory {}: {error}",
+                self.cache_root.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "failed to read cache directory {} entry: {error}",
+                    self.cache_root.display()
+                )
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !(name.starts_with(".frame-") && name.contains(".tmp-")) {
+                continue;
+            }
+            let path = entry.path();
+            let owned_file = path
+                .symlink_metadata()
+                .map(|metadata| metadata.file_type().is_file() || metadata.file_type().is_symlink())
+                .unwrap_or(false);
+            if !owned_file {
+                continue;
+            }
+            fs::remove_file(&path).map_err(|error| {
+                format!(
+                    "failed to remove interrupted cache temporary {}: {error}",
+                    path.display()
+                )
+            })?;
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+}
+
+fn decode_png_frame(width: u32, height: u32, mut file: fs::File) -> Result<Vec<u8>, String> {
+    validate_png_iend_trailer(&mut file)?;
+    let decoder = png::Decoder::new(BufReader::new(file));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("failed to read png header: {error}"))?;
+    let header = reader.info();
+    if header.width != width || header.height != height {
+        return Err(format!(
+            "png dimensions {}x{} do not match expected {width}x{height}",
+            header.width, header.height
+        ));
+    }
+    if header.color_type != png::ColorType::Rgba || header.bit_depth != png::BitDepth::Eight {
+        return Err("png color type or bit depth is not RGBA8".to_string());
+    }
+    let expected = width as usize * height as usize * BYTES_PER_PIXEL;
+    let capacity = reader
+        .output_buffer_size()
+        .ok_or_else(|| "png output buffer size is unknown".to_string())?;
+    if capacity < expected {
+        return Err(format!(
+            "png output buffer size {capacity} is smaller than expected {expected}"
+        ));
+    }
+    let mut bytes = vec![0; capacity];
+    let frame = reader
+        .next_frame(&mut bytes)
+        .map_err(|error| format!("failed to decode png image data: {error}"))?;
+    bytes.truncate(frame.buffer_size());
+    if bytes.len() != expected {
+        return Err(format!(
+            "decoded frame byte length {} does not match expected {expected}",
+            bytes.len()
+        ));
+    }
+    reader
+        .finish()
+        .map_err(|error| format!("png stream is truncated or malformed: {error}"))?;
+    Ok(bytes)
+}
+
+fn validate_png_iend_trailer(file: &mut fs::File) -> Result<(), String> {
+    const IEND_TRAILER: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+    let len = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect png length: {error}"))?
+        .len();
+    if len < IEND_TRAILER.len() as u64 {
+        return Err("png stream is truncated before the IEND trailer".to_string());
+    }
+    file.seek(SeekFrom::End(-(IEND_TRAILER.len() as i64)))
+        .map_err(|error| format!("failed to seek to png trailer: {error}"))?;
+    let mut trailer = [0; 12];
+    file.read_exact(&mut trailer)
+        .map_err(|error| format!("failed to read png trailer: {error}"))?;
+    if trailer != IEND_TRAILER {
+        return Err("png stream does not end at its IEND trailer".to_string());
+    }
+    file.rewind()
+        .map_err(|error| format!("failed to rewind png input: {error}"))
 }
 
 fn write_png_file(width: u32, height: u32, frame: &[u8], path: &Path) -> Result<(), String> {
