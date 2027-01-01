@@ -69,6 +69,31 @@ impl FrameClock {
     }
 }
 
+/// Export sorted, deduplicated zero-based timeline cue points for preview selection.
+///
+/// `candidates` are frame numbers collected from keyframes, repeat boundaries or
+/// caller-supplied markers. Frame `0` and the final frame `frames - 1` are always
+/// included so a preview can represent both timeline ends. Coincident candidates
+/// collapse to one cue. Every candidate must be inside the bounded timeline;
+/// malformed input is an error naming the failing field rather than silently
+/// dropping a cue.
+pub fn timeline_cues(frames: u32, candidates: &[u32]) -> Result<Vec<u32>, String> {
+    if frames == 0 {
+        return Err("timeline frames must be greater than zero".to_string());
+    }
+    let last = frames - 1;
+    let mut cues = std::collections::BTreeSet::from([0, last]);
+    for (index, frame) in candidates.iter().enumerate() {
+        if *frame >= frames {
+            return Err(format!(
+                "timeline cue candidate at index {index} is frame {frame}, outside 0..={last} for {frames} frames"
+            ));
+        }
+        cues.insert(*frame);
+    }
+    Ok(cues.into_iter().collect())
+}
+
 /// Which side of a step interval carries the instantaneous jump.
 ///
 /// Interior jump times are right-continuous: sampling exactly at a jump uses
