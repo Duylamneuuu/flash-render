@@ -10,8 +10,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Maximum width or height accepted for one raw frame.
 pub const MAX_AXIS: u32 = 8192;
@@ -114,6 +116,226 @@ impl RawVideoExport {
             self.output.as_os_str().to_owned(),
         ]
     }
+}
+
+/// Default wall-clock limit for one non-interactive FFmpeg capability probe.
+pub const ENCODER_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Probed FFmpeg version and advertised encoder codec names.
+///
+/// The probe is read-only evidence about one explicit FFmpeg executable. Codec
+/// support can still vary with runtime libraries and encoder options, so export
+/// errors remain authoritative; this structure exists to fail early with an
+/// actionable message instead of hanging or emitting an opaque pipe failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncoderCapabilities {
+    version: String,
+    codecs: std::collections::BTreeSet<String>,
+}
+
+impl EncoderCapabilities {
+    /// FFmpeg version text without the leading `ffmpeg version` prefix.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Sorted encoder codec names advertised by `ffmpeg -encoders`.
+    pub fn codecs(&self) -> impl Iterator<Item = &str> {
+        self.codecs.iter().map(String::as_str)
+    }
+
+    /// Whether the probed executable advertises `codec`.
+    pub fn supports_codec(&self, codec: &str) -> bool {
+        self.codecs.contains(codec)
+    }
+
+    /// Validate that `codec` is advertised, returning an actionable error.
+    pub fn require_codec(&self, codec: &str) -> Result<(), String> {
+        if codec.is_empty() {
+            return Err("encoder codec name must not be empty".to_string());
+        }
+        if self.supports_codec(codec) {
+            return Ok(());
+        }
+        Err(format!(
+            "encoder codec '{codec}' is unavailable in FFmpeg {}; install an FFmpeg build with that encoder or choose a codec listed by 'ffmpeg -encoders'",
+            self.version
+        ))
+    }
+}
+
+/// Probe encoder capabilities using the default bounded timeout.
+///
+/// Both probes are plain argv invocations (`-version` and `-encoders`) with no
+/// shell string and no standard-input interaction. A missing executable,
+/// non-zero status, malformed output or timeout returns an error that names the
+/// executable and the recovery action.
+pub fn probe_encoder_capabilities(
+    program: impl AsRef<Path>,
+) -> Result<EncoderCapabilities, String> {
+    probe_encoder_capabilities_with_timeout(
+        program,
+        Duration::from_secs(ENCODER_PROBE_TIMEOUT_SECS),
+    )
+}
+
+/// Probe encoder capabilities with an explicit positive timeout.
+///
+/// This timeout-aware form is public so callers and tests can enforce their own
+/// bounded agent workflows. The timeout applies independently to the version
+/// and encoder-list probes.
+pub fn probe_encoder_capabilities_with_timeout(
+    program: impl AsRef<Path>,
+    timeout: Duration,
+) -> Result<EncoderCapabilities, String> {
+    if timeout.is_zero() {
+        return Err("encoder capability probe timeout must be greater than zero".to_string());
+    }
+    let program = program.as_ref();
+    let version_output = run_capture_bounded(
+        program,
+        &[OsStr::new("-hide_banner"), OsStr::new("-version")],
+        timeout,
+        "version",
+    )?;
+    let version_text = String::from_utf8(version_output).map_err(|error| {
+        format!(
+            "ffmpeg version output from {} was not UTF-8: {error}",
+            program.display()
+        )
+    })?;
+    let version = version_text
+        .lines()
+        .find_map(|line| line.strip_prefix("ffmpeg version "))
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "ffmpeg version output from {} was malformed; repair the FFmpeg installation or configure a working encoder path",
+                program.display()
+            )
+        })?
+        .to_string();
+
+    let encoders_output = run_capture_bounded(
+        program,
+        &[OsStr::new("-hide_banner"), OsStr::new("-encoders")],
+        timeout,
+        "encoder list",
+    )?;
+    let encoders_text = String::from_utf8(encoders_output).map_err(|error| {
+        format!(
+            "ffmpeg encoder list output from {} was not UTF-8: {error}",
+            program.display()
+        )
+    })?;
+    let codecs = parse_encoder_names(&encoders_text);
+    if codecs.is_empty() {
+        return Err(format!(
+            "ffmpeg encoder list output from {} contained no codecs; repair the FFmpeg installation or configure a working encoder path",
+            program.display()
+        ));
+    }
+    Ok(EncoderCapabilities { version, codecs })
+}
+
+fn parse_encoder_names(output: &str) -> std::collections::BTreeSet<String> {
+    let mut codecs = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(codec) = parts.next() else {
+            continue;
+        };
+        if flags.len() == 6 && matches!(flags.as_bytes()[0], b'V' | b'A' | b'S') {
+            codecs.insert(codec.to_string());
+        }
+    }
+    codecs
+}
+
+fn run_capture_bounded(
+    program: &Path,
+    args: &[&OsStr],
+    timeout: Duration,
+    probe_name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "failed to spawn ffmpeg at {} for {probe_name} probe: {error}; install FFmpeg or configure the correct encoder path",
+            program.display()
+        )
+    })?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg capability probe did not provide stdout".to_string())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg capability probe did not provide stderr".to_string())?;
+    let stdout_reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        stdout_pipe.read_to_end(&mut output).map(|_| output)
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        stderr_pipe.read_to_end(&mut output).map(|_| output)
+    });
+
+    let started = Instant::now();
+    let status: ExitStatus = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!(
+                    "ffmpeg {probe_name} probe at {} timed out after {:?}; check the encoder installation or configure a responsive FFmpeg path",
+                    program.display(),
+                    timeout
+                ));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!(
+                    "failed while waiting for ffmpeg {probe_name} probe at {}: {error}",
+                    program.display()
+                ));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| format!("ffmpeg {probe_name} stdout reader panicked"))?
+        .map_err(|error| format!("failed to read ffmpeg {probe_name} stdout: {error}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| format!("ffmpeg {probe_name} stderr reader panicked"))?
+        .map_err(|error| format!("failed to read ffmpeg {probe_name} stderr: {error}"))?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr);
+        let detail = detail.trim();
+        return Err(format!(
+            "ffmpeg {probe_name} probe at {} exited with {status}: {detail}; repair the FFmpeg installation or configure a working encoder path",
+            program.display()
+        ));
+    }
+    Ok(stdout)
 }
 
 /// Managed streaming FFmpeg child for raw RGBA frames.
