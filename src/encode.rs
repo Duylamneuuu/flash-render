@@ -10,10 +10,14 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 /// Maximum width or height accepted for one raw frame.
 pub const MAX_AXIS: u32 = 8192;
@@ -249,7 +253,7 @@ fn parse_encoder_names(output: &str) -> std::collections::BTreeSet<String> {
         let Some(codec) = parts.next() else {
             continue;
         };
-        if flags.len() == 6 && matches!(flags.as_bytes()[0], b'V' | b'A' | b'S') {
+        if codec != "=" && flags.len() == 6 && matches!(flags.as_bytes()[0], b'V' | b'A' | b'S') {
             codecs.insert(codec.to_string());
         }
     }
@@ -268,6 +272,8 @@ fn run_capture_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn().map_err(|error| {
         format!(
             "failed to spawn ffmpeg at {} for {probe_name} probe: {error}; install FFmpeg or configure the correct encoder path",
@@ -282,51 +288,69 @@ fn run_capture_bounded(
         .stderr
         .take()
         .ok_or_else(|| "ffmpeg capability probe did not provide stderr".to_string())?;
-    let stdout_reader = thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut output = Vec::new();
-        stdout_pipe.read_to_end(&mut output).map(|_| output)
+        let _ = stdout_tx.send(stdout_pipe.read_to_end(&mut output).map(|_| output));
     });
-    let stderr_reader = thread::spawn(move || {
+    thread::spawn(move || {
         let mut output = Vec::new();
-        stderr_pipe.read_to_end(&mut output).map(|_| output)
+        let _ = stderr_tx.send(stderr_pipe.read_to_end(&mut output).map(|_| output));
     });
 
     let started = Instant::now();
-    let status: ExitStatus = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!(
-                    "ffmpeg {probe_name} probe at {} timed out after {:?}; check the encoder installation or configure a responsive FFmpeg path",
-                    program.display(),
-                    timeout
-                ));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!(
-                    "failed while waiting for ffmpeg {probe_name} probe at {}: {error}",
-                    program.display()
-                ));
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
+    let timed_out = loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(done)) => status = Some(done),
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_probe(&mut child);
+                    return Err(format!(
+                        "failed while waiting for ffmpeg {probe_name} probe at {}: {error}",
+                        program.display()
+                    ));
+                }
             }
         }
+        if stdout.is_none() {
+            if let Ok(output) = stdout_rx.try_recv() {
+                stdout = Some(output.map_err(|error| {
+                    format!("failed to read ffmpeg {probe_name} stdout: {error}")
+                })?);
+            }
+        }
+        if stderr.is_none() {
+            if let Ok(output) = stderr_rx.try_recv() {
+                stderr = Some(output.map_err(|error| {
+                    format!("failed to read ffmpeg {probe_name} stderr: {error}")
+                })?);
+            }
+        }
+        if status.is_some() && stdout.is_some() && stderr.is_some() {
+            break false;
+        }
+        if started.elapsed() >= timeout {
+            break true;
+        }
+        thread::sleep(Duration::from_millis(5));
     };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| format!("ffmpeg {probe_name} stdout reader panicked"))?
-        .map_err(|error| format!("failed to read ffmpeg {probe_name} stdout: {error}"))?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| format!("ffmpeg {probe_name} stderr reader panicked"))?
-        .map_err(|error| format!("failed to read ffmpeg {probe_name} stderr: {error}"))?;
+    if timed_out {
+        terminate_probe(&mut child);
+        return Err(format!(
+            "ffmpeg {probe_name} probe at {} timed out after {:?}; check the encoder installation or configure a responsive FFmpeg path",
+            program.display(),
+            timeout
+        ));
+    }
+
+    let status = status.expect("completed probe has an exit status");
+    let stdout = stdout.expect("completed probe has stdout");
+    let stderr = stderr.expect("completed probe has stderr");
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
         let detail = detail.trim();
@@ -336,6 +360,27 @@ fn run_capture_bounded(
         ));
     }
     Ok(stdout)
+}
+
+fn terminate_probe(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The probe is started in its own process group. A wrapper can exit or
+        // die while a descendant still holds the output pipes; SIGKILL to the
+        // group closes those writers instead of letting pipe EOF decide the
+        // deadline. `kill` is invoked as an argv vector, never through a shell.
+        let group = child.id().to_string();
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg("--")
+            .arg(format!("-{group}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Managed streaming FFmpeg child for raw RGBA frames.

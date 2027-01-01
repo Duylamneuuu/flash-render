@@ -32,7 +32,7 @@ case " $* " in
     echo 'ffmpeg version 6.1-test'
     ;;
   *" -encoders "*)
-    printf '%s\n' 'Encoders:' ' V..... libx264              H.264' ' V..... libx265              H.265' ' A..... aac                  AAC'
+    printf '%s\n' 'Encoders:' ' V..... = Video' ' A..... = Audio' ' ------' ' V..... libx264              H.264' ' V..... libx265              H.265' ' A..... aac                  AAC'
     ;;
   *) exit 2 ;;
 esac
@@ -52,6 +52,7 @@ fn probes_version_and_codec_availability_from_explicit_program() {
         capabilities.codecs().collect::<Vec<_>>(),
         vec!["aac", "libx264", "libx265"]
     );
+    assert!(!capabilities.supports_codec("="));
     capabilities.require_codec("libx264").unwrap();
     let _ = fs::remove_dir_all(root);
 }
@@ -92,7 +93,10 @@ fn unavailable_codec_error_tells_caller_to_install_or_choose_codec() {
 #[test]
 fn hung_probe_is_killed_reaped_and_reported_before_the_test_budget() {
     let root = test_root("hung");
-    let fake = write_fake_ffmpeg(&root, "#!/bin/sh\nwhile true; do sleep 1; done\n");
+    let fake = write_fake_ffmpeg(
+        &root,
+        "#!/bin/sh\nsh -c 'while true; do sleep 1; done' &\nwhile true; do sleep 1; done\n",
+    );
     let started = Instant::now();
 
     let err =
@@ -126,6 +130,31 @@ fn nonzero_and_malformed_probe_outputs_are_actionable_errors() {
     );
     let err = probe_encoder_capabilities(&malformed).unwrap_err();
     assert!(err.contains("malformed"), "unexpected error: {err}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn legend_rows_are_not_codecs_and_legend_only_output_fails() {
+    let root = test_root("legend");
+    let fake = write_fake_ffmpeg(
+        &root,
+        r#"#!/bin/sh
+case " $* " in
+  *" -version "*)
+    echo 'ffmpeg version 6.1-test'
+    ;;
+  *)
+    printf '%s\n' 'Encoders:' ' V..... = Video' ' A..... = Audio'
+    ;;
+esac
+"#,
+    );
+
+    let err = probe_encoder_capabilities(&fake).unwrap_err();
+    assert!(
+        err.contains("contained no codecs"),
+        "unexpected error: {err}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
