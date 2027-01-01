@@ -134,7 +134,10 @@ impl AffineTransform {
             return Err("rotation angle must be finite".to_string());
         }
         let quarter_turns = radians / std::f64::consts::FRAC_PI_2;
-        let (sin, cos) = if quarter_turns.fract() == 0.0 && quarter_turns.abs() < 9.0e15 {
+        let exact_quarter_turn = quarter_turns.fract() == 0.0
+            && quarter_turns.abs() < 9.0e15
+            && quarter_turns * std::f64::consts::FRAC_PI_2 == radians;
+        let (sin, cos) = if exact_quarter_turn {
             match (quarter_turns as i64).rem_euclid(4) {
                 0 => (0.0, 1.0),
                 1 => (1.0, 0.0),

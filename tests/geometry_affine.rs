@@ -142,6 +142,28 @@ fn exact_fractional_edges_inside_roundoff_tolerance_keep_coverage() {
 }
 
 #[test]
+fn near_quarter_angle_with_integral_rounded_quotient_is_not_snapped() {
+    let radians = 26.70353755551324;
+    assert_eq!(
+        radians / std::f64::consts::FRAC_PI_2,
+        17.0,
+        "fixture must exercise integer quotient roundoff"
+    );
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let rotated = AffineTransform::rotation(radians).unwrap();
+    let bounds = rect.transformed_bounds(&rotated).unwrap();
+    assert!(
+        bounds.width >= 2 && bounds.height >= 2,
+        "near-quarter rotation must keep both touched rows and columns: {bounds:?}"
+    );
+}
+
+#[test]
 fn singular_or_unrepresentable_transforms_return_explicit_errors() {
     for transform in [
         AffineTransform::scaling(0.0, 1.0).unwrap(),
