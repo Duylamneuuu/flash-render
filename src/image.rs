@@ -55,6 +55,131 @@ fn rgba_len(width: u32, height: u32, label: &str) -> Result<usize, String> {
 const PNG_DECODER_LIMIT_BYTES: usize =
     MAX_PIXELS as usize * BYTES_PER_PIXEL + MAX_AXIS as usize * BYTES_PER_PIXEL + 1024;
 
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = crc32_table();
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for byte in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize];
+    }
+    crc
+}
+
+fn validate_png_chunk_crcs(input: &[u8]) -> Result<(), String> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if input.len() < PNG_SIGNATURE.len() || &input[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return Err("png signature is invalid".to_string());
+    }
+
+    let mut offset = PNG_SIGNATURE.len();
+    while offset < input.len() {
+        if input.len() - offset < 12 {
+            return Err("png chunk header is truncated".to_string());
+        }
+        let length = u32::from_be_bytes([
+            input[offset],
+            input[offset + 1],
+            input[offset + 2],
+            input[offset + 3],
+        ]) as usize;
+        let chunk_type = &input[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or_else(|| "png chunk byte size overflowed usize".to_string())?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| "png chunk byte size overflowed usize".to_string())?;
+        if crc_end > input.len() {
+            return Err("png chunk data is truncated".to_string());
+        }
+
+        let mut crc = crc32_update(u32::MAX, chunk_type);
+        crc = crc32_update(crc, &input[data_start..data_end]);
+        crc = !crc;
+        let stored = u32::from_be_bytes([
+            input[data_end],
+            input[data_end + 1],
+            input[data_end + 2],
+            input[data_end + 3],
+        ]);
+        if crc != stored {
+            return Err(format!(
+                "png chunk {} CRC mismatch",
+                String::from_utf8_lossy(chunk_type)
+            ));
+        }
+
+        offset = crc_end;
+        if chunk_type == b"IEND" {
+            if offset != input.len() {
+                return Err("png has trailing bytes after IEND".to_string());
+            }
+            return Ok(());
+        }
+    }
+    Err("png IEND chunk is missing".to_string())
+}
+
+fn is_srgb_chromaticities(chromaticities: png::SourceChromaticities) -> bool {
+    chromaticities.white.0.into_scaled() == 31_270
+        && chromaticities.white.1.into_scaled() == 32_900
+        && chromaticities.red.0.into_scaled() == 64_000
+        && chromaticities.red.1.into_scaled() == 33_000
+        && chromaticities.green.0.into_scaled() == 30_000
+        && chromaticities.green.1.into_scaled() == 60_000
+        && chromaticities.blue.0.into_scaled() == 15_000
+        && chromaticities.blue.1.into_scaled() == 6_000
+}
+
+fn validate_png_color_space(info: &png::Info<'_>) -> Result<(), String> {
+    if info.icc_profile.is_some() {
+        return Err("png ICC color profiles are unsupported".to_string());
+    }
+    if info.srgb.is_some() {
+        return Ok(());
+    }
+    if let Some(cicp) = info.coding_independent_code_points {
+        let srgb_cicp = cicp.color_primaries == 1
+            && cicp.transfer_function == 13
+            && cicp.matrix_coefficients == 0
+            && cicp.is_video_full_range_image;
+        if !srgb_cicp {
+            return Err("png cICP color space is not sRGB".to_string());
+        }
+    }
+    if let Some(gamma) = info.gama_chunk {
+        if gamma.into_scaled() != 45_455 {
+            return Err("png gAMA color space is not sRGB".to_string());
+        }
+    }
+    if let Some(chromaticities) = info.chrm_chunk {
+        if !is_srgb_chromaticities(chromaticities) {
+            return Err("png cHRM color space is not sRGB".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_png_output(output: &OutputInfo, width: u32, height: u32) -> Result<(), String> {
     if output.width != width || output.height != height {
         return Err(format!(
@@ -137,11 +262,13 @@ fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> 
 /// allocating frame storage. The decoder normalizes palette, low-bit-depth and
 /// 16-bit inputs to eight bits per channel, expands missing alpha to opaque,
 /// and converts grayscale outputs to RGB. Malformed input returns an error
-/// naming the PNG field or decoding stage rather than panicking.
+/// naming the PNG field or decoding stage rather than panicking. Explicit non-sRGB
+/// color metadata is rejected instead of being misinterpreted as sRGB.
 pub fn decode_png_rgba(input: &[u8]) -> Result<Frame, String> {
     if input.is_empty() {
         return Err("png input is empty".to_string());
     }
+    validate_png_chunk_crcs(input)?;
 
     let mut decoder = Decoder::new_with_limits(
         Cursor::new(input),
@@ -162,6 +289,7 @@ pub fn decode_png_rgba(input: &[u8]) -> Result<Frame, String> {
     if reader.info().animation_control().is_some() {
         return Err("png animation is unsupported".to_string());
     }
+    validate_png_color_space(reader.info())?;
 
     let (color_type, bit_depth) = reader.output_color_type();
     if bit_depth != BitDepth::Eight {
