@@ -522,13 +522,12 @@ fn floor_div_positive(value: i128, divisor: i128) -> i128 {
     value.div_euclid(divisor)
 }
 
-fn append_repeat_cycles(
-    spans: &mut Vec<FrameRange>,
+fn repeat_cycle_bounds(
     dirty: FrameRange,
     repeat: RepeatRange,
     offset: i64,
     parent_frames: u32,
-) {
+) -> Option<(i128, i128)> {
     let cycle_len = i128::from(repeat.frame_count());
     let dirty_start = i128::from(dirty.start());
     let dirty_end = i128::from(dirty.end());
@@ -537,31 +536,64 @@ fn append_repeat_cycles(
 
     let first_cycle = (floor_div_positive(shifted_start - dirty_end, cycle_len) + 1).max(0);
     let last_cycle = floor_div_positive(shifted_end - dirty_start - 1, cycle_len);
-    if first_cycle > last_cycle {
+    (first_cycle <= last_cycle).then_some((first_cycle, last_cycle))
+}
+
+fn append_repeated_residues(
+    spans: &mut Vec<FrameRange>,
+    residues: &[FrameRange],
+    repeat: RepeatRange,
+    offset: i64,
+    parent_frames: u32,
+) {
+    let cycle_len = i128::from(repeat.frame_count());
+    let offset_i128 = i128::from(offset);
+    let mut entries = Vec::new();
+    for dirty in residues {
+        if let Some(bounds) = repeat_cycle_bounds(*dirty, repeat, offset, parent_frames) {
+            entries.push((*dirty, bounds));
+        }
+    }
+    if entries.is_empty() {
         return;
     }
 
-    let total_cycles = last_cycle - first_cycle + 1;
-    let available = MAX_REPEAT_PARENT_SPANS.saturating_sub(spans.len()) as i128;
-    let exact_cycles = if total_cycles <= available {
-        total_cycles
-    } else {
-        available.saturating_sub(1).max(0)
-    };
+    let first_cycle = entries
+        .iter()
+        .map(|(_, (first, _))| *first)
+        .min()
+        .expect("non-empty entries");
+    let last_cycle = entries
+        .iter()
+        .map(|(_, (_, last))| *last)
+        .max()
+        .expect("non-empty entries");
+    let final_end = entries
+        .iter()
+        .map(|(dirty, (_, last))| i128::from(dirty.end()) + *last * cycle_len + offset_i128)
+        .max()
+        .expect("non-empty entries");
 
-    for cycle in first_cycle..first_cycle + exact_cycles {
-        let start = dirty_start + cycle * cycle_len + i128::from(offset);
-        let end = dirty_end + cycle * cycle_len + i128::from(offset);
-        if let Some(span) = clipped_parent_span(start, end, parent_frames) {
-            append_bounded_span(spans, span);
-        }
-    }
-
-    let first_merged_cycle = first_cycle + exact_cycles;
-    if first_merged_cycle <= last_cycle {
-        let start = dirty_start + first_merged_cycle * cycle_len + i128::from(offset);
-        let end = dirty_end + last_cycle * cycle_len + i128::from(offset);
-        if let Some(span) = clipped_parent_span(start, end, parent_frames) {
+    let mut considered_candidates = 0_usize;
+    'cycles: for cycle in first_cycle..=last_cycle {
+        for (dirty, (first, last)) in &entries {
+            if cycle < *first || cycle > *last {
+                continue;
+            }
+            let start = i128::from(dirty.start()) + cycle * cycle_len + offset_i128;
+            let end = i128::from(dirty.end()) + cycle * cycle_len + offset_i128;
+            let Some(span) = clipped_parent_span(start, end, parent_frames) else {
+                continue;
+            };
+            considered_candidates += 1;
+            if spans.len() >= MAX_REPEAT_PARENT_SPANS.saturating_sub(1)
+                || considered_candidates >= MAX_REPEAT_PARENT_SPANS.saturating_sub(1)
+            {
+                if let Some(conservative) = clipped_parent_span(start, final_end, parent_frames) {
+                    append_bounded_span(spans, conservative);
+                }
+                break 'cycles;
+            }
             append_bounded_span(spans, span);
         }
     }
@@ -585,14 +617,17 @@ pub fn local_spans_to_parent(
     }
     let normalized = normalize_ranges(local_spans.to_vec());
     let mut parent_spans = Vec::new();
-    for span in normalized {
-        let Some(repeat) = transform.repeat() else {
+    let Some(repeat) = transform.repeat() else {
+        for span in normalized {
             if let Some(mapped) = shifted_span_once(span, transform.offset(), parent_frames) {
                 append_bounded_span(&mut parent_spans, mapped);
             }
-            continue;
-        };
+        }
+        return Ok(normalize_ranges(parent_spans));
+    };
 
+    let mut repeated_residues = Vec::new();
+    for span in normalized {
         if let Some(before_repeat) = intersect_bounds(span, 0, repeat.start()) {
             if let Some(mapped) =
                 shifted_span_once(before_repeat, transform.offset(), parent_frames)
@@ -601,15 +636,17 @@ pub fn local_spans_to_parent(
             }
         }
         if let Some(repeated) = intersect_bounds(span, repeat.start(), repeat.end()) {
-            append_repeat_cycles(
-                &mut parent_spans,
-                repeated,
-                repeat,
-                transform.offset(),
-                parent_frames,
-            );
+            repeated_residues.push(repeated);
         }
     }
+    let repeated_residues = normalize_ranges(repeated_residues);
+    append_repeated_residues(
+        &mut parent_spans,
+        &repeated_residues,
+        repeat,
+        transform.offset(),
+        parent_frames,
+    );
     Ok(normalize_ranges(parent_spans))
 }
 

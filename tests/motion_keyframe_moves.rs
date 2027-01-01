@@ -163,17 +163,34 @@ fn repeat_mapping_drops_unreachable_post_repeat_time_and_applies_offsets() {
 }
 
 #[test]
+fn repeat_mapping_interleaves_multiple_residue_spans_in_parent_order() {
+    let transform = GroupTimeTransform::new(0, Some(RepeatRange::new(0, 10).unwrap()));
+    let spans = local_spans_to_parent(&[range(1, 2), range(8, 9)], transform, 30).unwrap();
+    assert_eq!(
+        tuple_ranges(&spans),
+        vec![(1, 2), (8, 9), (11, 12), (18, 19), (21, 22), (28, 29)]
+    );
+}
+
+#[test]
 fn repeat_output_is_bounded_and_conservative_for_long_timelines() {
     let transform = GroupTimeTransform::new(0, Some(RepeatRange::new(0, 2).unwrap()));
     let spans = local_spans_to_parent(&[range(0, 1)], transform, 3000).unwrap();
     assert!(spans.len() <= MAX_REPEAT_PARENT_SPANS);
-    assert_eq!(spans.len(), MAX_REPEAT_PARENT_SPANS);
     for parent in (0..3000).step_by(2) {
         assert!(
             inside_any(&spans, parent),
             "repeated dirty frame {parent} omitted from bounded spans"
         );
     }
+
+    let continuous = local_spans_to_parent(
+        &[range(0, 1)],
+        GroupTimeTransform::new(0, Some(RepeatRange::new(0, 1).unwrap())),
+        3_000_000,
+    )
+    .unwrap();
+    assert_eq!(tuple_ranges(&continuous), vec![(0, 3_000_000)]);
 }
 
 #[test]
