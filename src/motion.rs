@@ -67,6 +67,193 @@ impl FrameClock {
     }
 }
 
+/// Which side of a step interval carries the instantaneous jump.
+///
+/// Interior jump times are right-continuous: sampling exactly at a jump uses
+/// the value after the jump. The final time `1.0` always uses output `1.0`.
+/// This is the duplicate-time policy for stepped easing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StepPosition {
+    /// Jump at the start of each interval, including time zero.
+    JumpStart,
+    /// Jump at the end of each interval, with the final jump at time one.
+    JumpEnd,
+}
+
+/// A bounded stepped timing curve over normalized time `0..=1`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SteppedEasing {
+    steps: u32,
+    position: StepPosition,
+}
+
+impl SteppedEasing {
+    /// Create a stepped curve with at least one interval.
+    pub fn new(steps: u32, position: StepPosition) -> Result<Self, String> {
+        if steps == 0 {
+            return Err("steps must be greater than zero".to_string());
+        }
+        Ok(SteppedEasing { steps, position })
+    }
+
+    /// Number of intervals in the curve.
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    /// Jump position policy.
+    pub fn position(&self) -> StepPosition {
+        self.position
+    }
+
+    /// Evaluate at normalized time `time`. Inputs outside `0..=1` and
+    /// non-finite inputs are errors rather than clamped silently.
+    pub fn sample01(&self, time: f64) -> Result<f64, String> {
+        validate_unit_time(time)?;
+        if time == 1.0 {
+            return Ok(1.0);
+        }
+        let position = (time * f64::from(self.steps)).floor();
+        let value = match self.position {
+            StepPosition::JumpEnd => position / f64::from(self.steps),
+            StepPosition::JumpStart => (position + 1.0) / f64::from(self.steps),
+        };
+        Ok(value.min(1.0))
+    }
+}
+
+/// A cubic Bézier timing curve over normalized time.
+///
+/// The curve endpoints are `(0, 0)` and `(1, 1)`. Control-point time
+/// coordinates `x1` and `x2` must be finite and inside `0..=1`; this makes the
+/// curve's time coordinate monotonic and gives each input time one canonical
+/// answer. Output controls `y1` and `y2` may be any finite values, permitting
+/// deliberate overshoot. `y1 = 0.0` gives a flat start tangent and
+/// `y2 = 1.0` gives a flat end tangent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CubicBezierEasing {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+impl CubicBezierEasing {
+    /// Create a cubic Bézier timing curve, rejecting non-finite controls and
+    /// time controls outside the monotonic unit interval.
+    pub fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<Self, String> {
+        for (name, value) in [("x1", x1), ("x2", x2)] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "cubic control {name} must be finite and inside 0..=1"
+                ));
+            }
+        }
+        for (name, value) in [("y1", y1), ("y2", y2)] {
+            if !value.is_finite() {
+                return Err(format!("cubic control {name} must be finite"));
+            }
+        }
+        Ok(CubicBezierEasing { x1, y1, x2, y2 })
+    }
+
+    /// Control points `(x1, y1, x2, y2)`.
+    pub fn controls(&self) -> (f64, f64, f64, f64) {
+        (self.x1, self.y1, self.x2, self.y2)
+    }
+
+    /// Evaluate at normalized input time `time`. The inversion uses a
+    /// deterministic Newton iteration with a bisection fallback, then samples
+    /// the output curve at the solved curve parameter.
+    pub fn sample01(&self, time: f64) -> Result<f64, String> {
+        validate_unit_time(time)?;
+        if time == 0.0 {
+            return Ok(0.0);
+        }
+        if time == 1.0 {
+            return Ok(1.0);
+        }
+        let parameter = self.solve_parameter(time);
+        let value = cubic_at(self.y1, self.y2, parameter);
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err("cubic easing output is not finite".to_string())
+        }
+    }
+
+    fn solve_parameter(&self, time: f64) -> f64 {
+        let mut parameter = time;
+        for _ in 0..8 {
+            let error = cubic_at(self.x1, self.x2, parameter) - time;
+            if error.abs() < 1e-10 {
+                return parameter;
+            }
+            let slope = cubic_derivative(self.x1, self.x2, parameter);
+            if slope.abs() < 1e-10 {
+                break;
+            }
+            parameter = (parameter - error / slope).clamp(0.0, 1.0);
+        }
+
+        let mut low = 0.0;
+        let mut high = 1.0;
+        let mut parameter = time;
+        for _ in 0..48 {
+            let value = cubic_at(self.x1, self.x2, parameter);
+            if (value - time).abs() < 1e-12 {
+                break;
+            }
+            if value < time {
+                low = parameter;
+            } else {
+                high = parameter;
+            }
+            parameter = (low + high) / 2.0;
+        }
+        parameter
+    }
+}
+
+/// A normalized timing curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Easing {
+    /// Linear timing; output equals input.
+    Linear,
+    /// Stepped timing with an explicit duplicate-time jump policy.
+    Stepped(SteppedEasing),
+    /// Cubic Bézier timing with monotonic input-time controls.
+    CubicBezier(CubicBezierEasing),
+}
+
+impl Easing {
+    /// Evaluate this timing curve at normalized time `time`.
+    pub fn sample01(&self, time: f64) -> Result<f64, String> {
+        match self {
+            Easing::Linear => validate_unit_time(time).map(|()| time),
+            Easing::Stepped(curve) => curve.sample01(time),
+            Easing::CubicBezier(curve) => curve.sample01(time),
+        }
+    }
+}
+
+fn validate_unit_time(time: f64) -> Result<(), String> {
+    if !time.is_finite() || !(0.0..=1.0).contains(&time) {
+        return Err("normalized easing time must be finite and inside 0..=1".to_string());
+    }
+    Ok(())
+}
+
+fn cubic_at(a1: f64, a2: f64, t: f64) -> f64 {
+    let inverse = 1.0 - t;
+    3.0 * inverse * inverse * t * a1 + 3.0 * inverse * t * t * a2 + t * t * t
+}
+
+fn cubic_derivative(a1: f64, a2: f64, t: f64) -> f64 {
+    let inverse = 1.0 - t;
+    3.0 * inverse * inverse * a1 + 6.0 * inverse * t * (a2 - a1) + 3.0 * t * t * (1.0 - a2)
+}
+
 fn validate_keys(keys: &[(u32, f64)]) -> Result<(), String> {
     if keys.is_empty() {
         return Err("keys must be non-empty".to_string());
