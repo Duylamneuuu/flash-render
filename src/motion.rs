@@ -67,14 +67,7 @@ impl FrameClock {
     }
 }
 
-/// Sample a strictly increasing linear keyframe track.
-///
-/// `keys` are `(frame, value)` pairs. Frames must strictly increase and values
-/// must be finite. Frames before the first key clamp to the first value and
-/// frames after the last key clamp to the last value; between keys the result
-/// is linearly interpolated. This function intentionally does not know the
-/// scene frame count; use [`FrameClock::sample`] when a clock is available.
-pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
+fn validate_keys(keys: &[(u32, f64)]) -> Result<(), String> {
     if keys.is_empty() {
         return Err("keys must be non-empty".to_string());
     }
@@ -94,6 +87,67 @@ pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
         }
         previous_frame = Some(*key_frame);
     }
+    Ok(())
+}
+
+fn segment_index(keys: &[(u32, f64)], frame: u32) -> Option<usize> {
+    if frame <= keys[0].0 || frame >= keys[keys.len() - 1].0 {
+        return None;
+    }
+    keys.iter().position(|(key_frame, _)| frame < *key_frame)
+}
+
+fn integer_coordinate(value: f64) -> Option<i32> {
+    if value.fract() == 0.0 && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX) {
+        Some(value as i32)
+    } else {
+        None
+    }
+}
+
+fn integer_numerator(start: i32, end: i32, span: u32, elapsed: u32) -> (i128, i128) {
+    let span = i128::from(span);
+    let start = i128::from(start);
+    let delta = i128::from(end) - start;
+    (start * span + delta * i128::from(elapsed), span)
+}
+
+fn interpolate_integer(start: i32, end: i32, span: u32, elapsed: u32) -> f64 {
+    let (numerator, denominator) = integer_numerator(start, end, span, elapsed);
+    if numerator % denominator == 0 {
+        return (numerator / denominator) as f64;
+    }
+    numerator as f64 / denominator as f64
+}
+
+fn interpolate_f64(start_value: f64, end_value: f64, span: u32, elapsed: u32) -> f64 {
+    let weighted = start_value * f64::from(span - elapsed) + end_value * f64::from(elapsed);
+    if weighted.is_finite() {
+        let result = weighted / f64::from(span);
+        if result.is_finite() {
+            return result;
+        }
+    }
+
+    // Very large finite endpoints can overflow the integer-distance weighted
+    // sum even though their interpolated result is representable. Fall back to
+    // normalized weights in that case.
+    let t = f64::from(elapsed) / f64::from(span);
+    start_value * (1.0 - t) + end_value * t
+}
+
+/// Sample a strictly increasing linear keyframe track.
+///
+/// `keys` are `(frame, value)` pairs. Frames must strictly increase and values
+/// must be finite. Frames before the first key clamp to the first value and
+/// frames after the last key clamp to the last value; between keys the result
+/// is linearly interpolated. Integer-valued endpoints inside the rectangle
+/// coordinate range use widened integer arithmetic before conversion to `f64`,
+/// so mathematically integral samples remain exact. This function intentionally
+/// does not know the scene frame count; use [`FrameClock::sample`] when a clock
+/// is available.
+pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
+    validate_keys(keys)?;
 
     if frame <= keys[0].0 {
         return Ok(keys[0].1);
@@ -101,15 +155,63 @@ pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
     if frame >= keys[keys.len() - 1].0 {
         return Ok(keys[keys.len() - 1].1);
     }
+    if let Some((_, value)) = keys.iter().find(|(key_frame, _)| *key_frame == frame) {
+        return Ok(*value);
+    }
 
-    let next = keys
-        .iter()
-        .position(|(key_frame, _)| frame < *key_frame)
-        .expect("frame was clamped before the final key");
+    let next = segment_index(keys, frame).expect("frame is inside the key span");
     let (start_frame, start_value) = keys[next - 1];
     let (end_frame, end_value) = keys[next];
-    let t = f64::from(frame - start_frame) / f64::from(end_frame - start_frame);
-    Ok(start_value * (1.0 - t) + end_value * t)
+    let span = end_frame - start_frame;
+    let elapsed = frame - start_frame;
+    if let (Some(start), Some(end)) = (
+        integer_coordinate(start_value),
+        integer_coordinate(end_value),
+    ) {
+        return Ok(interpolate_integer(start, end, span, elapsed));
+    }
+    Ok(interpolate_f64(start_value, end_value, span, elapsed))
+}
+
+/// Sample an animated rectangle origin track and snap it by rounding down.
+///
+/// Integer-valued endpoints inside the `i32` rectangle coordinate range are
+/// interpolated as an exact widened rational and use floor division. This avoids
+/// losing a pixel when the exact rational is integral or just below an integer
+/// but too close for `f64` to represent distinctly. Non-integer endpoints fall
+/// back to [`sample`] followed by [`snap_rect_origin`].
+pub fn snap_rect_origin_track(keys: &[(u32, f64)], frame: u32) -> Result<i32, String> {
+    validate_keys(keys)?;
+    if frame <= keys[0].0 {
+        return snap_rect_origin(keys[0].1);
+    }
+    if frame >= keys[keys.len() - 1].0 {
+        return snap_rect_origin(keys[keys.len() - 1].1);
+    }
+    if let Some((_, value)) = keys.iter().find(|(key_frame, _)| *key_frame == frame) {
+        return snap_rect_origin(*value);
+    }
+
+    let next = segment_index(keys, frame).expect("frame is inside the key span");
+    let (start_frame, start_value) = keys[next - 1];
+    let (end_frame, end_value) = keys[next];
+    if let (Some(start), Some(end)) = (
+        integer_coordinate(start_value),
+        integer_coordinate(end_value),
+    ) {
+        let span = end_frame - start_frame;
+        let elapsed = frame - start_frame;
+        let (numerator, denominator) = integer_numerator(start, end, span, elapsed);
+        let floored = numerator.div_euclid(denominator);
+        if floored < i128::from(i32::MIN) || floored > i128::from(i32::MAX) {
+            return Err(format!(
+                "rect origin track at frame {frame} outside i32 after rounding down"
+            ));
+        }
+        return Ok(floored as i32);
+    }
+
+    snap_rect_origin(sample(keys, frame)?)
 }
 
 /// Snap an animated rectangle origin coordinate by rounding down.
