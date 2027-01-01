@@ -93,13 +93,23 @@ fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> 
     match output.color_type {
         ColorType::Rgba => target.copy_from_slice(decoded),
         ColorType::Rgb => {
-            for (source, target) in decoded.chunks_exact(3).zip(target.chunks_exact_mut(4)) {
+            for (source, target) in decoded
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0.iter_mut())
+            {
                 target[..3].copy_from_slice(source);
                 target[3] = 255;
             }
         }
         ColorType::GrayscaleAlpha => {
-            for (source, target) in decoded.chunks_exact(2).zip(target.chunks_exact_mut(4)) {
+            for (source, target) in decoded
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0.iter_mut())
+            {
                 target[0] = source[0];
                 target[1] = source[0];
                 target[2] = source[0];
@@ -107,7 +117,7 @@ fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> 
             }
         }
         ColorType::Grayscale => {
-            for (source, target) in decoded.iter().zip(target.chunks_exact_mut(4)) {
+            for (source, target) in decoded.iter().zip(target.as_chunks_mut::<4>().0.iter_mut()) {
                 target[0] = *source;
                 target[1] = *source;
                 target[2] = *source;
