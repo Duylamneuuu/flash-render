@@ -284,3 +284,281 @@ impl ScratchBuffer {
             .expect("scratch frame exists after preparation"))
     }
 }
+
+/// Lease token for one live tile in a [`TilePool`].
+///
+/// Leases are opaque, inexpensive identifiers. They become invalid after
+/// release or reuse and are rejected by every pool operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TileLease {
+    pool_id: u64,
+    slot: usize,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct TileSlot {
+    generation: u64,
+    live: bool,
+    width: u32,
+    height: u32,
+    logical_len: usize,
+    bytes: Vec<u8>,
+}
+
+impl TileSlot {
+    fn validate_lease(&self, lease: TileLease, slot: usize, pool_id: u64) -> Result<(), String> {
+        if lease.pool_id != pool_id || lease.slot != slot || lease.generation != self.generation {
+            return Err("tile lease is stale or belongs to a different pool".to_string());
+        }
+        if !self.live {
+            return Err("tile lease is not live".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Bounded reusable storage for fixed-capacity RGBA tiles.
+///
+/// The pool is configured with the maximum logical dimensions of one tile.
+/// Edge tiles of an odd-sized image may borrow smaller logical dimensions;
+/// their bytes remain tightly packed using their logical row width. Idle tile
+/// allocations are reused, while total allocated capacity never exceeds
+/// `max_bytes`. Logical live bytes count only borrowed tiles' visible
+/// `width * height * 4` bytes; allocated bytes count fixed tile capacity.
+///
+/// Borrowing always zeroes the visible bytes before returning the lease, so
+/// pixels from a previous use cannot leak through this storage.
+#[derive(Debug)]
+pub struct TilePool {
+    pool_id: u64,
+    tile_width: u32,
+    tile_height: u32,
+    tile_capacity_bytes: usize,
+    max_bytes: usize,
+    allocated_bytes: usize,
+    live_bytes: usize,
+    live_capacity_bytes: usize,
+    peak_live_bytes: usize,
+    slots: Vec<TileSlot>,
+}
+
+impl TilePool {
+    /// Create an empty pool whose largest tile is `tile_width` by
+    /// `tile_height`. `max_bytes` bounds total allocated tile capacity and
+    /// must fit at least one tile.
+    pub fn new(tile_width: u32, tile_height: u32, max_bytes: usize) -> Result<Self, String> {
+        let tile_capacity_bytes = validate_tile_dimensions(tile_width, tile_height, "tile")?;
+        if max_bytes < tile_capacity_bytes {
+            return Err(format!(
+                "max bytes {max_bytes} is below one tile capacity {tile_capacity_bytes}"
+            ));
+        }
+        Ok(TilePool {
+            pool_id: next_pool_id(),
+            tile_width,
+            tile_height,
+            tile_capacity_bytes,
+            max_bytes,
+            allocated_bytes: 0,
+            live_bytes: 0,
+            live_capacity_bytes: 0,
+            peak_live_bytes: 0,
+            slots: Vec::new(),
+        })
+    }
+
+    /// Maximum logical tile dimensions.
+    pub fn tile_dimensions(&self) -> (u32, u32) {
+        (self.tile_width, self.tile_height)
+    }
+
+    /// Total configured byte bound for tile allocations.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Total fixed-capacity bytes currently allocated by the pool.
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    /// Visible logical bytes currently borrowed.
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    /// Fixed-capacity bytes currently borrowed.
+    pub fn live_capacity_bytes(&self) -> usize {
+        self.live_capacity_bytes
+    }
+
+    /// Highest visible logical live byte count observed since construction.
+    pub fn peak_live_bytes(&self) -> usize {
+        self.peak_live_bytes
+    }
+
+    /// Number of live borrowed tiles.
+    pub fn live_tiles(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.live).count()
+    }
+
+    /// Borrow a zeroed tile with logical dimensions no larger than the
+    /// pool's fixed tile dimensions.
+    ///
+    /// An idle fixed-capacity allocation is reused when available. Otherwise
+    /// a new one is allocated only if the configured total byte bound permits
+    /// it. Validation or allocation failure leaves the pool unchanged.
+    pub fn borrow(&mut self, width: u32, height: u32) -> Result<TileLease, String> {
+        if width == 0 || height == 0 {
+            return Err("borrowed tile dimensions must be greater than zero".to_string());
+        }
+        if width > self.tile_width || height > self.tile_height {
+            return Err(format!(
+                "borrowed tile {width}x{height} exceeds pool tile {}x{}",
+                self.tile_width, self.tile_height
+            ));
+        }
+        let logical_len = usize::try_from(u64::from(width) * u64::from(height))
+            .ok()
+            .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
+            .ok_or_else(|| "borrowed tile byte size overflowed usize".to_string())?;
+
+        if let Some(index) = self.slots.iter().position(|slot| !slot.live) {
+            let generation = self.slots[index].generation + 1;
+            let slot = &mut self.slots[index];
+            slot.generation = generation;
+            slot.live = true;
+            slot.width = width;
+            slot.height = height;
+            slot.logical_len = logical_len;
+            slot.bytes[..logical_len].fill(0);
+            self.live_bytes += logical_len;
+            self.live_capacity_bytes += self.tile_capacity_bytes;
+            self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+            return Ok(TileLease {
+                pool_id: self.pool_id,
+                slot: index,
+                generation,
+            });
+        }
+
+        if self.allocated_bytes + self.tile_capacity_bytes > self.max_bytes {
+            return Err(format!(
+                "tile pool byte bound {} would be exceeded",
+                self.max_bytes
+            ));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.tile_capacity_bytes)
+            .map_err(|err| {
+                format!(
+                    "tile allocation failed for {} bytes: {err}",
+                    self.tile_capacity_bytes
+                )
+            })?;
+        bytes.resize(self.tile_capacity_bytes, 0);
+
+        let index = self.slots.len();
+        self.slots.push(TileSlot {
+            generation: 1,
+            live: true,
+            width,
+            height,
+            logical_len,
+            bytes,
+        });
+        self.allocated_bytes += self.tile_capacity_bytes;
+        self.live_bytes += logical_len;
+        self.live_capacity_bytes += self.tile_capacity_bytes;
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        Ok(TileLease {
+            pool_id: self.pool_id,
+            slot: index,
+            generation: 1,
+        })
+    }
+
+    /// Release a live tile back to the pool. Releasing a stale, foreign or
+    /// already released lease is an explicit error.
+    pub fn release(&mut self, lease: TileLease) -> Result<(), String> {
+        let slot = self.slot_mut(lease)?;
+        slot.live = false;
+        self.live_bytes -= slot.logical_len;
+        self.live_capacity_bytes -= self.tile_capacity_bytes;
+        Ok(())
+    }
+
+    /// Logical dimensions of a live borrowed tile.
+    pub fn dimensions(&self, lease: TileLease) -> Result<(u32, u32), String> {
+        let slot = self.slot(lease)?;
+        Ok((slot.width, slot.height))
+    }
+
+    /// Visible tightly packed RGBA bytes of a live borrowed tile.
+    pub fn bytes(&self, lease: TileLease) -> Result<&[u8], String> {
+        let slot = self.slot(lease)?;
+        Ok(&slot.bytes[..slot.logical_len])
+    }
+
+    /// Mutable visible tightly packed RGBA bytes of a live borrowed tile.
+    pub fn bytes_mut(&mut self, lease: TileLease) -> Result<&mut [u8], String> {
+        let slot = self.slot_mut(lease)?;
+        Ok(&mut slot.bytes[..slot.logical_len])
+    }
+
+    fn slot(&self, lease: TileLease) -> Result<&TileSlot, String> {
+        let slot = self
+            .slots
+            .get(lease.slot)
+            .ok_or_else(|| "tile lease is stale or belongs to a different pool".to_string())?;
+        slot.validate_lease(lease, lease.slot, self.pool_id)?;
+        Ok(slot)
+    }
+
+    fn slot_mut(&mut self, lease: TileLease) -> Result<&mut TileSlot, String> {
+        let pool_id = self.pool_id;
+        let slot = self
+            .slots
+            .get_mut(lease.slot)
+            .ok_or_else(|| "tile lease is stale or belongs to a different pool".to_string())?;
+        slot.validate_lease(lease, lease.slot, pool_id)?;
+        Ok(slot)
+    }
+}
+
+fn validate_tile_dimensions(width: u32, height: u32, label: &str) -> Result<usize, String> {
+    if width == 0 {
+        return Err(format!("{label} width must be greater than zero"));
+    }
+    if height == 0 {
+        return Err(format!("{label} height must be greater than zero"));
+    }
+    if width > MAX_AXIS {
+        return Err(format!("{label} width {width} exceeds maximum {MAX_AXIS}"));
+    }
+    if height > MAX_AXIS {
+        return Err(format!(
+            "{label} height {height} exceeds maximum {MAX_AXIS}"
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| format!("{label} pixels overflowed while multiplying width by height"))?;
+    if pixels > MAX_PIXELS {
+        return Err(format!(
+            "{label} pixels {pixels} exceeds maximum {MAX_PIXELS}"
+        ));
+    }
+    usize::try_from(pixels)
+        .ok()
+        .and_then(|p| p.checked_mul(BYTES_PER_PIXEL))
+        .ok_or_else(|| format!("{label} byte size overflowed usize"))
+}
+
+fn next_pool_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed)
+}
