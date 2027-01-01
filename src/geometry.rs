@@ -124,19 +124,27 @@ impl AffineTransform {
         Self::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
     }
 
-    /// Create a counter-clockwise rotation in radians.
+    /// Create a counter-clockwise rotation in radians in the renderer's
+    /// rightward/`+Y` down coordinate plane.
+    ///
+    /// Exact integral multiples of `FRAC_PI_2` use canonical zero and signed-one
+    /// coefficients so their transformed bounds do not depend on libm roundoff.
     pub fn rotation(radians: f64) -> Result<Self, String> {
         if !radians.is_finite() {
             return Err("rotation angle must be finite".to_string());
         }
-        Self::new(
-            radians.cos(),
-            radians.sin(),
-            -radians.sin(),
-            radians.cos(),
-            0.0,
-            0.0,
-        )
+        let quarter_turns = radians / std::f64::consts::FRAC_PI_2;
+        let (sin, cos) = if quarter_turns.fract() == 0.0 && quarter_turns.abs() < 9.0e15 {
+            match (quarter_turns as i64).rem_euclid(4) {
+                0 => (0.0, 1.0),
+                1 => (1.0, 0.0),
+                2 => (0.0, -1.0),
+                _ => (-1.0, 0.0),
+            }
+        } else {
+            (radians.sin(), radians.cos())
+        };
+        Self::new(cos, -sin, sin, cos, 0.0, 0.0)
     }
 
     /// Matrix determinant `a*d - b*c`.
@@ -196,11 +204,10 @@ impl AffineTransform {
     /// Transform the four continuous rectangle corners and return the smallest
     /// end-exclusive integer rectangle containing their bounds.
     ///
-    /// Coordinates within a small roundoff tolerance of an integer are snapped
-    /// before flooring/ceiling so exact translations, scales and inverse round
-    /// trips do not grow by one pixel. The result errors if any transformed
-    /// coordinate is non-finite, its origin leaves the signed `i32` range, or
-    /// its width/height exceeds `u32`.
+    /// The actual extrema are floored/ceiled without a proximity snap so a
+    /// genuine fractional edge can never be rounded inward. The result errors
+    /// if any transformed coordinate is non-finite, its origin leaves the
+    /// signed `i32` range, or its width/height exceeds `u32`.
     pub fn transform_rect_bounds(&self, rect: &Rect) -> Result<Rect, String> {
         let x0 = f64::from(rect.x);
         let y0 = f64::from(rect.y);
@@ -219,10 +226,10 @@ impl AffineTransform {
             max_y = max_y.max(y);
         }
 
-        let start_x = snap_near_integer(min_x).floor();
-        let start_y = snap_near_integer(min_y).floor();
-        let end_x = snap_near_integer(max_x).ceil();
-        let end_y = snap_near_integer(max_y).ceil();
+        let start_x = min_x.floor();
+        let start_y = min_y.floor();
+        let end_x = max_x.ceil();
+        let end_y = max_y.ceil();
         if start_x < f64::from(i32::MIN)
             || start_x > f64::from(i32::MAX)
             || start_y < f64::from(i32::MIN)
@@ -255,15 +262,5 @@ impl AffineTransform {
         } else {
             Err("affine transform coefficients must be finite".to_string())
         }
-    }
-}
-
-fn snap_near_integer(value: f64) -> f64 {
-    let rounded = value.round();
-    let tolerance = 1e-12 * value.abs().max(1.0);
-    if (value - rounded).abs() <= tolerance {
-        rounded
-    } else {
-        value
     }
 }

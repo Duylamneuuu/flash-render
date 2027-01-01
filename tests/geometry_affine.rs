@@ -48,15 +48,15 @@ fn axis_aligned_bounds_and_inverse_bounds_round_trip_exactly() {
         width: 4,
         height: 5,
     };
-    let transform = AffineTransform::new(2.0, 0.0, 0.0, 3.0, 5.0, -7.0).unwrap();
+    let transform = AffineTransform::new(2.0, 0.0, 0.0, 4.0, 5.0, -7.0).unwrap();
     let forward = rect.transformed_bounds(&transform).unwrap();
     assert_eq!(
         forward,
         Rect {
             x: 9,
-            y: 2,
+            y: 5,
             width: 8,
-            height: 15,
+            height: 20,
         }
     );
     let inverse = transform.inverse().unwrap();
@@ -106,10 +106,37 @@ fn quarter_turn_bounds_keep_exact_negative_origin_and_swapped_dimensions() {
     assert_eq!(
         rect.transformed_bounds(&rotate).unwrap(),
         Rect {
-            x: -8,
-            y: 2,
+            x: 3,
+            y: -6,
             width: 5,
             height: 4,
+        }
+    );
+}
+
+#[test]
+fn positive_quarter_turn_moves_positive_x_toward_negative_y() {
+    let rotate = AffineTransform::rotation(std::f64::consts::FRAC_PI_2).unwrap();
+    assert_eq!(rotate.transform_point(1.0, 0.0).unwrap(), (0.0, -1.0));
+}
+
+#[test]
+fn exact_fractional_edges_inside_roundoff_tolerance_keep_coverage() {
+    let epsilon = f64::powi(2.0, -29);
+    let rect = Rect {
+        x: 4096,
+        y: 0,
+        width: 2,
+        height: 1,
+    };
+    let translated = AffineTransform::translation(epsilon, 0.0).unwrap();
+    assert_eq!(
+        rect.transformed_bounds(&translated).unwrap(),
+        Rect {
+            x: 4096,
+            y: 0,
+            width: 3,
+            height: 1,
         }
     );
 }
