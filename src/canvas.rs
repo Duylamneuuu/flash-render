@@ -449,6 +449,9 @@ impl TilePool {
                 self.max_bytes
             ));
         }
+        self.slots
+            .try_reserve_exact(1)
+            .map_err(|err| format!("tile slot allocation failed: {err}"))?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(self.tile_capacity_bytes)
