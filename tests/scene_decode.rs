@@ -106,3 +106,56 @@ fn malformed_json_and_out_of_range_numbers_are_rejected() {
     let huge = valid_scene().replace(r#""x":0"#, r#""x":1e999"#);
     assert!(parse(&huge).is_err());
 }
+
+#[test]
+fn mistyped_fields_report_field_paths() {
+    let input = valid_scene().replace(r#""width": 160"#, r#""width": "160""#);
+    let err = parse(&input).expect_err("mistyped width must fail");
+    assert!(err.contains("width"), "{err}");
+    assert!(!err.contains("line"), "{err}");
+
+    let input = valid_scene().replace(r#""x":0"#, r#""x":"0""#);
+    let err = parse(&input).expect_err("mistyped x must fail");
+    assert!(err.contains("nodes[0].x"), "{err}");
+}
+
+#[test]
+fn positional_scene_and_node_arrays_are_rejected() {
+    let positional_scene = r##"[1,160,90,24,24,"#0E1420",[]]"##;
+    let err = parse(positional_scene).expect_err("positional scene must fail");
+    assert!(err.contains("expected a JSON object"), "{err}");
+
+    let positional_node = valid_scene().replace(
+        r##"{"id":"sun","kind":"rect","x":0,"y":37,"width":16,"height":16,"fill":"#FFA826",
+         "keys":{"x":[[0,0],[23,144]]}}"##,
+        r##"["sun","rect",0,37,16,16,"#FFA826"]"##,
+    );
+    let err = parse(&positional_node).expect_err("positional node must fail");
+    assert!(err.contains("nodes[0]"), "{err}");
+    assert!(err.contains("expected a JSON object"), "{err}");
+}
+
+#[test]
+fn unsupported_version_and_kind_win_over_shape_errors() {
+    let version = parse(r#"{"version":2}"#).expect_err("version must fail");
+    assert!(version.contains("version"), "{version}");
+
+    let kind_input = valid_scene().replace(r#""kind":"rect","x":0,"#, r#""kind":"sprite","#);
+    let err = parse(&kind_input).expect_err("unknown kind must fail");
+    assert!(err.contains("nodes[0].kind"), "{err}");
+    assert!(err.contains("unknown node kind"), "{err}");
+}
+
+#[test]
+fn unknown_named_fields_report_field_paths() {
+    let input = valid_scene().replace(r#""fps": 24"#, r#""fps": 24,"extra": true"#);
+    let err = parse(&input).expect_err("unknown scene field must fail");
+    assert!(err.contains("extra"), "{err}");
+
+    let input = valid_scene().replace(
+        "\"fill\":\"#FFA826\"",
+        "\"fill\":\"#FFA826\",\"extra\":true",
+    );
+    let err = parse(&input).expect_err("unknown node field must fail");
+    assert!(err.contains("nodes[0].extra"), "{err}");
+}

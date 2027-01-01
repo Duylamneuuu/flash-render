@@ -6,7 +6,6 @@ publish = false
 default-run = "flash"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [[bin]]
