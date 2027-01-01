@@ -1,6 +1,7 @@
 use flash_render::parallel::{
     execute_parallel_frames, CancellationToken, OrderedFrameScheduler, ParallelExecutorConfig,
 };
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -366,4 +367,24 @@ fn executor_validates_boundaries_and_one_in_flight_serializes_workers() {
 
     assert_eq!(max_active.load(AtomicOrdering::SeqCst), 1);
     assert_eq!(output, vec![(0, 0), (1, 1), (2, 2)]);
+}
+
+#[test]
+fn sink_panic_unwinds_instead_of_blocking_worker_shutdown() {
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _ = execute_parallel_frames(
+            2,
+            executor_config(2, 2),
+            CancellationToken::new(),
+            |frame, _cancellation| Ok::<u32, String>(frame),
+            |frame, _result| {
+                if frame == 0 {
+                    panic!("test panic in ordered sink");
+                }
+                Ok::<(), String>(())
+            },
+        );
+    }));
+
+    assert!(panic.is_err(), "sink panic must propagate to the caller");
 }

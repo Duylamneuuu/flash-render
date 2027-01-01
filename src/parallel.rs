@@ -334,11 +334,14 @@ where
 
     let worker_count = config.workers.min(frame_count as usize);
     let (result_tx, result_rx) = mpsc::channel::<WorkerCompletion<T>>();
-    let mut worker_senders = Vec::with_capacity(worker_count);
-    let mut idle_workers = VecDeque::new();
     let render = &render;
 
     thread::scope(|scope| {
+        // Keep request senders inside the scope body. If the sink or thread
+        // creation panics, dropping them closes every worker channel before
+        // the scope joins, so idle workers cannot block shutdown forever.
+        let mut worker_senders = Vec::with_capacity(worker_count);
+        let mut idle_workers = VecDeque::new();
         for worker in 0..worker_count {
             let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
             worker_senders.push(request_tx);
