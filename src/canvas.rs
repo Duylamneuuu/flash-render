@@ -95,6 +95,97 @@ impl Frame {
         Some(&mut self.bytes[index..index + BYTES_PER_PIXEL])
     }
 
+    /// Fill one end-exclusive horizontal span with `color`, clipping it to
+    /// this frame. Returns the number of pixels written.
+    ///
+    /// `x_start` and `x_end` are signed 64-bit coordinates so callers can pass
+    /// widened rectangle endpoints without a lossy cast. Inverted, empty and
+    /// fully offscreen spans are valid no-ops rather than errors.
+    pub fn fill_row_clipped(&mut self, y: i32, x_start: i64, x_end: i64, color: [u8; 4]) -> usize {
+        if y < 0 || y >= self.height as i32 || x_end <= x_start {
+            return 0;
+        }
+        let start = x_start.max(0);
+        let end = x_end.min(i64::from(self.width));
+        if end <= start {
+            return 0;
+        }
+
+        let row_start = y as usize * self.width as usize;
+        let pixel_count = (end - start) as usize;
+        for x in start..end {
+            let index = (row_start + x as usize) * BYTES_PER_PIXEL;
+            self.bytes[index..index + BYTES_PER_PIXEL].copy_from_slice(&color);
+        }
+        pixel_count
+    }
+
+    /// Fill a signed end-exclusive rectangle with `color`, clipped to this
+    /// frame. Returns the number of pixels written.
+    pub fn fill_rect_clipped(&mut self, rect: crate::geometry::Rect, color: [u8; 4]) -> usize {
+        let start_y = i64::from(rect.y).max(0);
+        let end_y = rect.end_y().min(i64::from(self.height));
+        if end_y <= start_y {
+            return 0;
+        }
+        let mut written = 0;
+        for y in start_y..end_y {
+            written += self.fill_row_clipped(y as i32, i64::from(rect.x), rect.end_x(), color);
+        }
+        written
+    }
+
+    /// Copy a cropped source rectangle into this frame with raw byte semantics.
+    ///
+    /// The crop uses end-exclusive source coordinates. Its top-left corner is
+    /// placed at `(dst_x, dst_y)` before clipping, so clipping the destination
+    /// edge preserves the alignment of the remaining source pixels. Both the
+    /// crop and destination are clipped; no blending, scaling or channel
+    /// conversion occurs. Returns the number of pixels copied. Fully offscreen
+    /// or empty copies are valid no-ops.
+    pub fn blit_crop(
+        &mut self,
+        source: &Frame,
+        crop: crate::geometry::Rect,
+        dst_x: i32,
+        dst_y: i32,
+    ) -> usize {
+        let crop_x = i64::from(crop.x);
+        let crop_y = i64::from(crop.y);
+        let dst_x64 = i64::from(dst_x);
+        let dst_y64 = i64::from(dst_y);
+
+        let src_x_start = crop_x.max(0).max(crop_x - dst_x64);
+        let src_x_end = crop
+            .end_x()
+            .min(i64::from(source.width))
+            .min(crop_x + i64::from(self.width) - dst_x64);
+        let src_y_start = crop_y.max(0).max(crop_y - dst_y64);
+        let src_y_end = crop
+            .end_y()
+            .min(i64::from(source.height))
+            .min(crop_y + i64::from(self.height) - dst_y64);
+        if src_x_end <= src_x_start || src_y_end <= src_y_start {
+            return 0;
+        }
+
+        let width = (src_x_end - src_x_start) as usize;
+        let byte_width = width * BYTES_PER_PIXEL;
+        let mut copied = 0;
+        for source_y in src_y_start..src_y_end {
+            let out_y = dst_y64 + (source_y - crop_y);
+            let out_x = dst_x64 + (src_x_start - crop_x);
+            let source_index = (source_y as usize * source.width as usize + src_x_start as usize)
+                * BYTES_PER_PIXEL;
+            let dest_index =
+                (out_y as usize * self.width as usize + out_x as usize) * BYTES_PER_PIXEL;
+            self.bytes[dest_index..dest_index + byte_width]
+                .copy_from_slice(&source.bytes[source_index..source_index + byte_width]);
+            copied += width;
+        }
+        copied
+    }
+
     fn pixel_index(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.width || y >= self.height {
             return None;
