@@ -5,6 +5,10 @@
 //! compositing intermediates; quantized semi-transparent round trips are not
 //! guaranteed to be bit-exact, while opaque colors and canonical transparent
 //! black round trip exactly.
+//!
+//! Linear-light conversion uses the standard sRGB transfer curve. Linear
+//! values are normalized to `0.0..=1.0`; conversion back to RGBA8 rounds to
+//! the nearest code value and validates the input range explicitly.
 
 fn multiply_alpha(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
@@ -87,4 +91,43 @@ pub fn unpremultiply_alpha(premultiplied: [u8; 4]) -> Result<[u8; 4], String> {
     let straighten =
         |channel: u8| ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)) as u8;
     Ok([straighten(red), straighten(green), straighten(blue), alpha])
+}
+
+/// Normalized sRGB input where the decode transfer curve changes shape.
+pub const SRGB_DECODE_THRESHOLD: f64 = 0.04045;
+/// Normalized linear-light input where the encode transfer curve changes shape.
+pub const SRGB_ENCODE_THRESHOLD: f64 = 0.0031308;
+
+/// Convert one RGBA8 sRGB channel to normalized linear light.
+///
+/// This implements the standard sRGB decode curve: `c / 12.92` at or below
+/// [`SRGB_DECODE_THRESHOLD`], otherwise `((c + 0.055) / 1.055)^2.4`.
+/// The result is deterministic for a given input on the supported Rust target.
+pub fn srgb_u8_to_linear(value: u8) -> f64 {
+    let c = f64::from(value) / 255.0;
+    if c <= SRGB_DECODE_THRESHOLD {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert one normalized linear-light channel back to an sRGB RGBA8 code.
+///
+/// Values must be finite and inside `0.0..=1.0`. The result is rounded to the
+/// nearest integer code. Errors name the failing `linear` field instead of
+/// panicking or clamping malformed input.
+pub fn linear_to_srgb_u8(linear: f64) -> Result<u8, String> {
+    if !linear.is_finite() {
+        return Err("linear channel must be finite".to_string());
+    }
+    if !(0.0..=1.0).contains(&linear) {
+        return Err(format!("linear channel {linear} is outside 0.0..=1.0"));
+    }
+    let srgb = if linear <= SRGB_ENCODE_THRESHOLD {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    Ok((srgb * 255.0).round() as u8)
 }
