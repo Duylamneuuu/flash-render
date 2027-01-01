@@ -1,12 +1,15 @@
-//! FFmpeg raw RGBA command construction and export validation.
+//! FFmpeg raw RGBA command construction, streaming and export validation.
 //!
-//! The M1 encoder lane validates dimensions, rate and output paths before any
+//! The encoder lane validates dimensions, rate and output paths before any
 //! child process exists. FFmpeg invocation is represented as an argv vector,
-//! never as a shell command string. Streaming frames, process lifecycle
-//! management and container probing are implemented by later encode cards.
+//! never as a shell command string. Frames are accepted one at a time in
+//! presentation order, written with partial-write handling, and the managed
+//! child is reaped on finalization or dropped after a failure.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 /// Maximum width or height accepted for one raw frame.
 pub const MAX_AXIS: u32 = 8192;
@@ -109,6 +112,172 @@ impl RawVideoExport {
             self.output.as_os_str().to_owned(),
         ]
     }
+}
+
+/// Managed streaming FFmpeg child for raw RGBA frames.
+///
+/// Frames must be supplied in presentation order and each must be exactly
+/// [`RawVideoExport::frame_byte_len`] bytes. The interface stores no queued
+/// frames: every call writes one complete frame or returns an error. Closing
+/// the input and waiting for the child is explicit through
+/// [`FFmpegEncoder::finish`]. If the encoder is dropped after a write or spawn
+/// failure, the child input is closed, a still-running child is killed, and
+/// the process is reaped.
+pub struct FFmpegEncoder {
+    export: RawVideoExport,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    frames_written: u64,
+}
+
+impl FFmpegEncoder {
+    /// Spawn `ffmpeg` with the validated raw RGBA argv.
+    pub fn spawn(export: RawVideoExport) -> Result<Self, String> {
+        let argv = export.ffmpeg_raw_rgba_argv();
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("failed to spawn ffmpeg: {error}"))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg child did not provide a stdin pipe".to_string());
+        };
+        Ok(FFmpegEncoder {
+            export,
+            child: Some(child),
+            stdin: Some(stdin),
+            frames_written: 0,
+        })
+    }
+
+    /// Number of complete frames accepted by the encoder.
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    /// Write one complete frame in presentation order.
+    ///
+    /// `write_all` handles partial writes. A wrong-sized frame is rejected
+    /// before touching the pipe. If the pipe fails, including a broken pipe
+    /// after FFmpeg exits early, the child is aborted and reaped before the
+    /// error is returned.
+    pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        let expected = self.export.frame_byte_len();
+        if frame.len() != expected {
+            return Err(format!(
+                "frame byte length {} does not match expected {expected}",
+                frame.len()
+            ));
+        }
+        let frame_index = self.frames_written;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("ffmpeg stdin is already closed".to_string());
+        };
+        if let Err(error) = stdin.write_all(frame) {
+            let detail = if error.kind() == ErrorKind::BrokenPipe {
+                format!("broken pipe: {error}")
+            } else {
+                error.to_string()
+            };
+            self.abort();
+            return Err(format!(
+                "failed to write frame {frame_index} ({expected} bytes): {detail}"
+            ));
+        }
+        self.frames_written += 1;
+        Ok(())
+    }
+
+    /// Close FFmpeg input, wait for completion, and validate the exit status.
+    ///
+    /// The child is always consumed and reaped by this call. A non-zero exit
+    /// status is returned with FFmpeg's stderr when available.
+    pub fn finish(mut self) -> Result<(), String> {
+        drop(self.stdin.take());
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| "ffmpeg child is no longer running".to_string())?;
+        let frames = self.frames_written;
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("failed to wait for ffmpeg: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            Err(format!(
+                "ffmpeg exited with {} after {frames} frames",
+                output.status
+            ))
+        } else {
+            Err(format!(
+                "ffmpeg exited with {} after {frames} frames: {stderr}",
+                output.status
+            ))
+        }
+    }
+
+    fn abort(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FFmpegEncoder {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Probe the decoded video frame count of a finished media file with ffprobe.
+///
+/// The input path must satisfy the same explicit-path rules as encoder output.
+/// ffprobe is invoked as an argv vector with no shell. Both spawn failure and
+/// a non-zero ffprobe status are propagated with stderr when available.
+pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
+    validate_output_path(path, "probe input")?;
+    let output = Command::new("ffprobe")
+        .args([
+            OsStr::new("-v"),
+            OsStr::new("error"),
+            OsStr::new("-select_streams"),
+            OsStr::new("v:0"),
+            OsStr::new("-count_frames"),
+            OsStr::new("-show_entries"),
+            OsStr::new("stream=nb_read_frames"),
+            OsStr::new("-of"),
+            OsStr::new("csv=p=0"),
+            path.as_os_str(),
+        ])
+        .output()
+        .map_err(|error| format!("failed to spawn ffprobe: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        return Err(format!("ffprobe exited with {}: {stderr}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .parse::<u32>()
+        .map_err(|error| format!("ffprobe frame count was not an integer: {error}"))
 }
 
 /// Validate raw RGBA frame dimensions before allocation or export.
