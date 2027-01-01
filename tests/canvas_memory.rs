@@ -81,6 +81,62 @@ fn huge_schedules_are_checked_exactly_and_scratch_overflow_is_an_error() {
 }
 
 #[test]
+fn reference_memory_audit_matches_documented_peak_working_sets() {
+    for (width, height, frame_bytes, peak_bytes) in [
+        (1920, 1080, 8_294_400, 66_355_200),
+        (3840, 2160, 33_177_600, 265_420_800),
+        (8192, 2048, 67_108_864, 536_870_912),
+    ] {
+        assert_eq!(frame_byte_len(width, height).unwrap(), frame_bytes);
+        let estimate = estimate_render_memory(width, height, 8, 4, 4, 1).unwrap();
+        assert_eq!(estimate.in_flight_frames, 4);
+        assert_eq!(estimate.active_workers, 4);
+        assert_eq!(estimate.frame_slots, 8);
+        assert_eq!(estimate.total_bytes, peak_bytes);
+    }
+}
+
+#[test]
+fn extreme_dimensions_and_each_memory_arithmetic_overflow_are_errors() {
+    for (width, height, field) in [
+        (u32::MAX, 1, "width"),
+        (1, u32::MAX, "height"),
+        (u32::MAX, u32::MAX, "width"),
+    ] {
+        let err = frame_byte_len(width, height).expect_err("extreme dimensions must fail");
+        assert!(err.contains(field), "unexpected error: {err}");
+    }
+
+    let err = estimate_render_memory(1, 1, 2, 2, 2, usize::MAX)
+        .expect_err("scratch multiplication must overflow");
+    assert!(
+        err.contains("scratch frame slot count overflowed"),
+        "unexpected error: {err}"
+    );
+
+    let err = estimate_render_memory(1, 1, 1, 1, 1, usize::MAX)
+        .expect_err("frame slot addition must overflow");
+    assert!(
+        err.contains("total frame slot count overflowed"),
+        "unexpected error: {err}"
+    );
+
+    let err = estimate_render_memory(
+        8192,
+        2048,
+        u32::MAX,
+        u32::MAX as usize,
+        u32::MAX as usize,
+        100,
+    )
+    .expect_err("total byte multiplication must overflow");
+    assert!(
+        err.contains("estimated render memory overflowed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn estimator_validation_matches_frame_constructor_without_large_allocation() {
     for (width, height) in [(0, 1), (1, 0), (8193, 1), (8192, 2049)] {
         let estimate_err =

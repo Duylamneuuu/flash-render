@@ -5,7 +5,8 @@
 //!
 //! Subview composition uses the blend lane's scalar source-over row math.
 //! Scratch buffers are explicitly prepared before reuse so pixels from an
-//! earlier frame cannot leak into the next composition.
+//! earlier frame cannot leak into the next composition. Allocation limits and
+//! reference peak working sets are audited in `docs/canvas/memory-audit.md`.
 
 /// Maximum width or height accepted for one frame.
 pub const MAX_AXIS: u32 = 8192;
