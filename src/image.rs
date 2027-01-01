@@ -1,11 +1,13 @@
-//! Bounded RGBA image scaling and aspect-preserving fit math.
+//! Bounded PNG decoding, RGBA image scaling, and aspect-preserving fit math.
 //!
 //! Scaling operates on tightly packed straight RGBA8 bytes in row-major order.
 //! Nearest-neighbor sampling uses destination pixel centers. Aspect fitting
 //! centers the largest integer-sized rectangle that fits inside the target
 //! without exceeding either target axis.
 
-use crate::canvas::{BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
+use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
+use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
+use std::io::Cursor;
 
 /// A centered aspect-preserving rectangle inside a target viewport.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -48,6 +50,138 @@ fn rgba_len(width: u32, height: u32, label: &str) -> Result<usize, String> {
         .ok()
         .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
         .ok_or_else(|| format!("{label} byte size overflowed usize"))
+}
+
+const PNG_DECODER_LIMIT_BYTES: usize =
+    MAX_PIXELS as usize * BYTES_PER_PIXEL + MAX_AXIS as usize * BYTES_PER_PIXEL + 1024;
+
+fn validate_png_output(output: &OutputInfo, width: u32, height: u32) -> Result<(), String> {
+    if output.width != width || output.height != height {
+        return Err(format!(
+            "png output dimensions {}x{} do not match header {width}x{height}",
+            output.width, output.height
+        ));
+    }
+    if output.bit_depth != BitDepth::Eight {
+        return Err("png output bit depth is not 8".to_string());
+    }
+    let expected_line_size = width as usize * output.color_type.samples();
+    if output.line_size != expected_line_size {
+        return Err(format!(
+            "png output line size {} does not match expected {expected_line_size}",
+            output.line_size
+        ));
+    }
+    Ok(())
+}
+
+fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> Result<(), String> {
+    validate_png_output(output, frame.width(), frame.height())?;
+    let height = output.height as usize;
+    let needed = output
+        .line_size
+        .checked_mul(height)
+        .ok_or_else(|| "png output byte size overflowed usize".to_string())?;
+    if decoded.len() < needed {
+        return Err(format!(
+            "png output byte length {} is shorter than expected {needed}",
+            decoded.len()
+        ));
+    }
+    let decoded = &decoded[..needed];
+    let target = frame.bytes_mut();
+    match output.color_type {
+        ColorType::Rgba => target.copy_from_slice(decoded),
+        ColorType::Rgb => {
+            for (source, target) in decoded.chunks_exact(3).zip(target.chunks_exact_mut(4)) {
+                target[..3].copy_from_slice(source);
+                target[3] = 255;
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            for (source, target) in decoded.chunks_exact(2).zip(target.chunks_exact_mut(4)) {
+                target[0] = source[0];
+                target[1] = source[0];
+                target[2] = source[0];
+                target[3] = source[1];
+            }
+        }
+        ColorType::Grayscale => {
+            for (source, target) in decoded.iter().zip(target.chunks_exact_mut(4)) {
+                target[0] = *source;
+                target[1] = *source;
+                target[2] = *source;
+                target[3] = 255;
+            }
+        }
+        ColorType::Indexed => {
+            return Err("png output color type indexed is unsupported".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Decode a non-animated PNG asset into a bounded tightly packed RGBA8 frame.
+///
+/// Dimensions are checked against the canvas axis and pixel-count limits before
+/// allocating frame storage. The decoder normalizes palette, low-bit-depth and
+/// 16-bit inputs to eight bits per channel, expands missing alpha to opaque,
+/// and converts grayscale outputs to RGB. Malformed input returns an error
+/// naming the PNG field or decoding stage rather than panicking.
+pub fn decode_png_rgba(input: &[u8]) -> Result<Frame, String> {
+    if input.is_empty() {
+        return Err("png input is empty".to_string());
+    }
+
+    let mut decoder = Decoder::new_with_limits(
+        Cursor::new(input),
+        Limits {
+            bytes: PNG_DECODER_LIMIT_BYTES,
+        },
+    );
+    decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
+    let (width, height) = decoder
+        .read_header_info()
+        .map_err(|err| format!("png header: {err}"))?
+        .size();
+    validate_dimensions(width, height, "png")?;
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("png metadata: {err}"))?;
+    if reader.info().animation_control().is_some() {
+        return Err("png animation is unsupported".to_string());
+    }
+
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != BitDepth::Eight {
+        return Err("png output bit depth is not 8".to_string());
+    }
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "png output byte size overflowed usize".to_string())?;
+    let mut frame = Frame::new(width, height).map_err(|err| format!("png frame: {err}"))?;
+
+    if color_type == ColorType::Rgba && output_len == frame.bytes().len() {
+        let output = reader
+            .next_frame(frame.bytes_mut())
+            .map_err(|err| format!("png image data: {err}"))?;
+        validate_png_output(&output, width, height)?;
+    } else {
+        let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(output_len)
+            .map_err(|err| format!("png output allocation failed for {output_len} bytes: {err}"))?;
+        decoded.resize(output_len, 0);
+        let output = reader
+            .next_frame(&mut decoded)
+            .map_err(|err| format!("png image data: {err}"))?;
+        expand_png_output(&decoded, &output, &mut frame)?;
+    }
+    reader
+        .finish()
+        .map_err(|err| format!("png trailer: {err}"))?;
+    Ok(frame)
 }
 
 /// Scale tightly packed RGBA8 pixels with nearest-neighbor sampling.
