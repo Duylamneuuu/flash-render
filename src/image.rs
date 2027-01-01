@@ -152,20 +152,22 @@ fn is_srgb_chromaticities(chromaticities: png::SourceChromaticities) -> bool {
 }
 
 fn validate_png_color_space(info: &png::Info<'_>) -> Result<(), String> {
-    if info.icc_profile.is_some() {
-        return Err("png ICC color profiles are unsupported".to_string());
-    }
-    if info.srgb.is_some() {
-        return Ok(());
-    }
     if let Some(cicp) = info.coding_independent_code_points {
         let srgb_cicp = cicp.color_primaries == 1
             && cicp.transfer_function == 13
             && cicp.matrix_coefficients == 0
             && cicp.is_video_full_range_image;
-        if !srgb_cicp {
-            return Err("png cICP color space is not sRGB".to_string());
-        }
+        return if srgb_cicp {
+            Ok(())
+        } else {
+            Err("png cICP color space is not sRGB".to_string())
+        };
+    }
+    if info.icc_profile.is_some() {
+        return Err("png ICC color profiles are unsupported".to_string());
+    }
+    if info.srgb.is_some() {
+        return Ok(());
     }
     if let Some(gamma) = info.gama_chunk {
         if gamma.into_scaled() != 45_455 {

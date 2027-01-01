@@ -72,6 +72,49 @@ fn corrupt_chunk_crc(input: &[u8], chunk_type: &[u8; 4]) -> Vec<u8> {
     panic!("chunk not present in test PNG");
 }
 
+fn crc32_test(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+        }
+    }
+    !crc
+}
+
+fn insert_chunk_before_idat(input: &[u8], chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut offset = 8;
+    while offset + 12 <= input.len() {
+        let length = u32::from_be_bytes([
+            input[offset],
+            input[offset + 1],
+            input[offset + 2],
+            input[offset + 3],
+        ]) as usize;
+        if input[offset + 4..offset + 8] == *b"IDAT" {
+            break;
+        }
+        offset += 12 + length;
+    }
+
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(chunk_type);
+    chunk.extend_from_slice(data);
+    let mut crc_input = chunk_type.to_vec();
+    crc_input.extend_from_slice(data);
+    chunk.extend_from_slice(&crc32_test(&crc_input).to_be_bytes());
+
+    let mut output = input.to_vec();
+    output.splice(offset..offset, chunk);
+    output
+}
+
 #[test]
 fn decodes_rgba_alpha_bytes() {
     let frame = decode_png_rgba(RGBA_2X1).unwrap();
@@ -191,4 +234,31 @@ fn rejects_animated_png_before_decoding_frames() {
     }
     let err = decode_png_rgba(&encoded).expect_err("APNG must fail");
     assert!(err.contains("animation"), "unexpected error: {err}");
+}
+
+#[test]
+fn cicp_takes_precedence_over_fallback_color_metadata() {
+    let linear = encode_png(
+        1,
+        1,
+        ColorType::Rgb,
+        BitDepth::Eight,
+        &[128, 64, 32],
+        |encoder| encoder.set_source_gamma(ScaledFloat::from_scaled(100_000)),
+    );
+    let linear_with_srgb_cicp = insert_chunk_before_idat(&linear, b"cICP", &[1, 13, 0, 1]);
+    let frame = decode_png_rgba(&linear_with_srgb_cicp).unwrap();
+    assert_eq!(frame.pixel(0, 0), Some(&[128, 64, 32, 255][..]));
+
+    let srgb = encode_png(
+        1,
+        1,
+        ColorType::Rgb,
+        BitDepth::Eight,
+        &[128, 64, 32],
+        |encoder| encoder.set_source_srgb(SrgbRenderingIntent::Perceptual),
+    );
+    let srgb_with_pq_cicp = insert_chunk_before_idat(&srgb, b"cICP", &[9, 16, 0, 1]);
+    let err = decode_png_rgba(&srgb_with_pq_cicp).expect_err("non-sRGB cICP must fail");
+    assert!(err.contains("cICP"), "unexpected error: {err}");
 }
