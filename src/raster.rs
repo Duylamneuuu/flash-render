@@ -81,6 +81,12 @@ pub fn rectangle_spans(
     Ok(spans)
 }
 
+fn covers_pixel(center_x: f64, center_y: f64, radius_squared: f64, x: u32, y: u32) -> bool {
+    let dx = f64::from(x) + 0.5 - center_x;
+    let dy = f64::from(y) + 0.5 - center_y;
+    dx * dx + dy * dy <= radius_squared
+}
+
 /// Clip a circle to a viewport and emit one center-sampled coverage span per
 /// covered row.
 ///
@@ -114,30 +120,42 @@ pub fn circle_spans(
     }
 
     let radius_squared = radius * radius;
+    if !radius_squared.is_finite() {
+        return Err("circle radius is too large".to_string());
+    }
     let mut spans = Vec::new();
     for y in 0..viewport_height {
-        let dy = f64::from(y) + 0.5 - center_y;
-        let vertical_remaining = radius_squared - dy * dy;
-        if vertical_remaining < 0.0 {
+        let nearest_x = (center_x - 0.5)
+            .round()
+            .clamp(0.0, f64::from(viewport_width - 1)) as u32;
+        if !covers_pixel(center_x, center_y, radius_squared, nearest_x, y) {
             continue;
         }
 
-        let half_width = vertical_remaining.sqrt();
-        let first = (center_x - half_width - 0.5).ceil();
-        let last_inclusive = (center_x + half_width - 0.5).floor();
-        if !first.is_finite() || !last_inclusive.is_finite() {
-            return Err("circle coordinates are outside the supported range".to_string());
+        let mut low = 0;
+        let mut high = nearest_x;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if covers_pixel(center_x, center_y, radius_squared, mid, y) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
         }
+        let x_start = low;
 
-        let x_start = first.max(0.0) as u32;
-        let x_end_inclusive = last_inclusive.min(f64::from(viewport_width) - 1.0);
-        if x_end_inclusive < f64::from(x_start) {
-            continue;
+        let mut low = nearest_x;
+        let mut high = viewport_width - 1;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if covers_pixel(center_x, center_y, radius_squared, mid, y) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
         }
-        let x_end = (x_end_inclusive as u32) + 1;
-        if x_start < x_end {
-            spans.push(Span { y, x_start, x_end });
-        }
+        let x_end = low + 1;
+        spans.push(Span { y, x_start, x_end });
     }
     Ok(spans)
 }

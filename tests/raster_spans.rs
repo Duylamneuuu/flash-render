@@ -59,6 +59,22 @@ fn partially_visible_circle_clips_at_viewport_edge() {
 }
 
 #[test]
+fn fractional_circle_boundary_uses_distance_predicate() {
+    // The only pixel center is at squared distance 0.25000000000000006,
+    // just outside radius squared 0.25. Endpoint rounding must not widen
+    // the circle enough to include it.
+    assert_eq!(circle_spans(0.1, 0.8, 0.5, 1, 1).unwrap(), vec![]);
+}
+
+#[test]
+fn exact_tangency_remains_covered() {
+    assert_eq!(
+        circle_spans(1.5, 0.5, 1.0, 3, 1).unwrap(),
+        vec![span(0, 0, 3)]
+    );
+}
+
+#[test]
 fn offscreen_and_zero_radius_circles_emit_no_spans() {
     assert_eq!(circle_spans(-10.0, -10.0, 2.0, 5, 5).unwrap(), vec![]);
     assert_eq!(circle_spans(10.0, 2.0, 2.0, 5, 5).unwrap(), vec![]);
