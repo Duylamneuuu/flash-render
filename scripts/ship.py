@@ -1,5 +1,6 @@
 """Publish a claimed PR. Optional --land only for narrow, green, own-lane changes."""
 import argparse
+import datetime as dt
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,47 @@ def narrow(key, lane, paths):
         re.fullmatch(rf"tests/{lane}_[a-zA-Z0-9_]+\.rs", p) or
         re.fullmatch(rf"(examples|docs|fixtures)/{lane}/[A-Za-z0-9_./-]+", p)
         for p in paths)
+
+
+def reviewed(pr, head_time):
+    """A successful status alone can still mean Devin reported a bug."""
+    if pr["author"]["login"] not in {"app/devin-ai-integration", "devin-ai-integration[bot]"}:
+        return False
+    url = f"https://app.devin.ai/review/{REPO}/pull/{pr['number']}".lower()
+    if not any(c.get("context") == "Devin Review" and c.get("state") == "SUCCESS"
+               and (c.get("targetUrl") or "").lower().rstrip("/") == url
+               for c in pr["statusCheckRollup"]):
+        return False
+    comments = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{REPO}/issues/{pr['number']}/comments?per_page=100"],
+        text=True))
+    if len(comments) >= 100:
+        return False
+    summaries = [c for c in comments if (c.get("user") or {}).get("id") == 158243242
+                 and "<!-- devin-review-summary -->" in c["body"]]
+    if not summaries:
+        return False
+    last = max(summaries, key=lambda c: c["updated_at"])
+    if int(dt.datetime.fromisoformat(last["updated_at"].replace("Z", "+00:00")).timestamp()) < head_time:
+        return False
+    return last["body"].startswith("## ✅ Devin Review: No Issues Found\n")
+
+
+def threads_clear(number, head):
+    query = """query($number:Int!) {
+      repository(owner:"Duylamneuuu", name:"flash-render") {
+        pullRequest(number:$number) {
+          headRefOid
+          reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
+        }
+      }
+    }"""
+    raw = subprocess.check_output(["gh", "api", "graphql", "-f", "query=" + query,
+                                   "-F", f"number={number}"], text=True)
+    pr = json.loads(raw)["data"]["repository"]["pullRequest"]
+    threads = pr["reviewThreads"]
+    return (pr["headRefOid"] == head and not threads["pageInfo"]["hasNextPage"]
+            and all(t["isResolved"] for t in threads["nodes"]))
 
 
 def main():
@@ -60,9 +102,10 @@ def main():
     if not args.land or not narrow(key,card.lane,paths):
         print("REVIEW: leave this PR open for an integrator")
         return
+    head_time = int(git("show", "-s", "--format=%ct", head))
     for _ in range(45):
         p = json.loads(gh("pr","view",branch,"--json",
-            "number,baseRefName,headRefOid,isCrossRepository,isDraft,reviewDecision,state,mergeStateStatus,statusCheckRollup"))
+            "number,author,baseRefName,headRefOid,isCrossRepository,isDraft,reviewDecision,state,mergeStateStatus,statusCheckRollup"))
         if p["state"] == "MERGED":
             return
         if (p["state"] != "OPEN" or p["headRefOid"] != head or p["baseRefName"] != "main"
@@ -73,7 +116,9 @@ def main():
                      and c.get("conclusion")=="SUCCESS" for c in checks)
         if any(c.get("conclusion") in ("FAILURE","CANCELLED","TIMED_OUT") for c in checks):
             raise SystemExit("CI failed. Inspect and repair this PR.")
-        if passed and p["mergeStateStatus"] == "CLEAN":
+        if passed and p["mergeStateStatus"] == "CLEAN" and reviewed(p, head_time):
+            if not threads_clear(p["number"], head):
+                raise SystemExit("Review threads pending or head changed. Leave open.")
             if current() != key or git("rev-parse", PREFIX+key) != head:
                 raise SystemExit("Lost lease")
             if git("merge-base",MAIN,head) != git("rev-parse",MAIN):
