@@ -14,6 +14,148 @@ pub const MAX_PIXELS: u64 = 16_777_216;
 /// Bytes in one RGBA8 pixel.
 pub const BYTES_PER_PIXEL: usize = 4;
 
+/// Return the exact tightly packed byte size for a valid frame without
+/// allocating it.
+///
+/// The dimension validation and error naming match [`Frame::new`]. This lets
+/// a caller reject an oversized render plan before any frame or worker
+/// allocation is attempted.
+pub fn frame_byte_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 {
+        return Err("width must be greater than zero".to_string());
+    }
+    if height == 0 {
+        return Err("height must be greater than zero".to_string());
+    }
+    if width > MAX_AXIS {
+        return Err(format!("width {width} exceeds maximum {MAX_AXIS}"));
+    }
+    if height > MAX_AXIS {
+        return Err(format!("height {height} exceeds maximum {MAX_AXIS}"));
+    }
+
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "pixels overflowed while multiplying width by height".to_string())?;
+    if pixels > MAX_PIXELS {
+        return Err(format!("pixels {pixels} exceeds maximum {MAX_PIXELS}"));
+    }
+    usize::try_from(pixels)
+        .ok()
+        .and_then(|p| p.checked_mul(BYTES_PER_PIXEL))
+        .ok_or_else(|| "frame byte size overflowed usize".to_string())
+}
+
+/// Checked upper-bound estimate for frame pixel memory in one streaming
+/// parallel render.
+///
+/// `in_flight_frames` is capped by both the configured maximum and the scene
+/// frame count because the executor never stores future frames. Similarly,
+/// `active_workers` is capped by the frame count and in-flight capacity: extra
+/// configured workers may be spawned, but they cannot hold frame scratch while
+/// no frame is assigned. `frame_slots` is `in_flight_frames +
+/// active_workers * scratch_frames_per_worker`, where each output frame is
+/// already counted once in the in-flight portion.
+///
+/// The estimate covers only tightly packed frame/scratch pixel buffers owned
+/// by the canvas lane. It deliberately excludes thread stacks, encoded output,
+/// source assets, allocator bookkeeping and scene metadata; integrations must
+/// budget those separately. `total_bytes` uses checked arithmetic and reports
+/// overflow instead of wrapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderMemoryEstimate {
+    /// Tightly packed bytes in one output frame.
+    pub frame_bytes: usize,
+    /// Maximum frames that can be assigned or awaiting ordered output.
+    pub in_flight_frames: usize,
+    /// Maximum workers that can simultaneously render a frame.
+    pub active_workers: usize,
+    /// Total output plus scratch frame slots in the upper-bound estimate.
+    pub frame_slots: usize,
+    /// Checked total frame and scratch pixel bytes.
+    pub total_bytes: usize,
+}
+
+/// Estimate streaming render frame memory using checked arithmetic.
+///
+/// `frame_count`, `workers` and `max_inflight` must be nonzero.
+/// `scratch_frames_per_worker` counts additional full-frame temporary buffers
+/// each rendering worker may hold; pass zero when rendering uses no full-frame
+/// scratch. The total does not multiply by `frame_count` because frames are
+/// streamed rather than retained for the whole scene.
+pub fn estimate_render_memory(
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    workers: usize,
+    max_inflight: usize,
+    scratch_frames_per_worker: usize,
+) -> Result<RenderMemoryEstimate, String> {
+    if frame_count == 0 {
+        return Err("frame_count must be greater than zero".to_string());
+    }
+    if workers == 0 {
+        return Err("workers must be greater than zero".to_string());
+    }
+    if max_inflight == 0 {
+        return Err("max_inflight must be greater than zero".to_string());
+    }
+
+    let frame_bytes = frame_byte_len(width, height)?;
+    let frame_count =
+        usize::try_from(frame_count).map_err(|_| "frame_count does not fit usize".to_string())?;
+    let in_flight_frames = max_inflight.min(frame_count);
+    let active_workers = workers.min(in_flight_frames);
+    let scratch_slots = active_workers
+        .checked_mul(scratch_frames_per_worker)
+        .ok_or_else(|| "scratch frame slot count overflowed usize".to_string())?;
+    let frame_slots = in_flight_frames
+        .checked_add(scratch_slots)
+        .ok_or_else(|| "total frame slot count overflowed usize".to_string())?;
+    let total_bytes = frame_slots
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| "estimated render memory overflowed usize".to_string())?;
+
+    Ok(RenderMemoryEstimate {
+        frame_bytes,
+        in_flight_frames,
+        active_workers,
+        frame_slots,
+        total_bytes,
+    })
+}
+
+/// Estimate streaming render frame memory and reject it when it exceeds the
+/// configured byte budget.
+///
+/// The error is produced before any frame allocation or worker spawn would be
+/// started by the caller. An exactly equal budget is accepted.
+pub fn validate_render_memory_budget(
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    workers: usize,
+    max_inflight: usize,
+    scratch_frames_per_worker: usize,
+    budget_bytes: usize,
+) -> Result<RenderMemoryEstimate, String> {
+    let estimate = estimate_render_memory(
+        width,
+        height,
+        frame_count,
+        workers,
+        max_inflight,
+        scratch_frames_per_worker,
+    )?;
+    if estimate.total_bytes > budget_bytes {
+        return Err(format!(
+            "estimated render memory {} bytes exceeds configured budget {budget_bytes} bytes before spawning workers ({} frame slots of {} bytes)",
+            estimate.total_bytes, estimate.frame_slots, estimate.frame_bytes
+        ));
+    }
+    Ok(estimate)
+}
+
 /// A bounded, tightly packed RGBA8 frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
@@ -31,29 +173,7 @@ impl Frame {
     /// overflow, or allocation failure. No storage is allocated before all
     /// dimension checks pass.
     pub fn new(width: u32, height: u32) -> Result<Frame, String> {
-        if width == 0 {
-            return Err("width must be greater than zero".to_string());
-        }
-        if height == 0 {
-            return Err("height must be greater than zero".to_string());
-        }
-        if width > MAX_AXIS {
-            return Err(format!("width {width} exceeds maximum {MAX_AXIS}"));
-        }
-        if height > MAX_AXIS {
-            return Err(format!("height {height} exceeds maximum {MAX_AXIS}"));
-        }
-
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or_else(|| "pixels overflowed while multiplying width by height".to_string())?;
-        if pixels > MAX_PIXELS {
-            return Err(format!("pixels {pixels} exceeds maximum {MAX_PIXELS}"));
-        }
-        let len = usize::try_from(pixels)
-            .ok()
-            .and_then(|p| p.checked_mul(BYTES_PER_PIXEL))
-            .ok_or_else(|| "frame byte size overflowed usize".to_string())?;
+        let len = frame_byte_len(width, height)?;
 
         let mut bytes = Vec::new();
         bytes
