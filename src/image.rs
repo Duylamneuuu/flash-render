@@ -1,11 +1,13 @@
-//! Bounded RGBA image scaling and aspect-preserving fit math.
+//! Bounded PNG decoding, RGBA image scaling, and aspect-preserving fit math.
 //!
 //! Scaling operates on tightly packed straight RGBA8 bytes in row-major order.
 //! Nearest-neighbor sampling uses destination pixel centers. Aspect fitting
 //! centers the largest integer-sized rectangle that fits inside the target
 //! without exceeding either target axis.
 
-use crate::canvas::{BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
+use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
+use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
+use std::io::Cursor;
 
 /// A centered aspect-preserving rectangle inside a target viewport.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -48,6 +50,278 @@ fn rgba_len(width: u32, height: u32, label: &str) -> Result<usize, String> {
         .ok()
         .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
         .ok_or_else(|| format!("{label} byte size overflowed usize"))
+}
+
+const PNG_DECODER_LIMIT_BYTES: usize =
+    MAX_PIXELS as usize * BYTES_PER_PIXEL + MAX_AXIS as usize * BYTES_PER_PIXEL + 1024;
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = crc32_table();
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for byte in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize];
+    }
+    crc
+}
+
+fn validate_png_chunk_crcs(input: &[u8]) -> Result<(), String> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if input.len() < PNG_SIGNATURE.len() || &input[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return Err("png signature is invalid".to_string());
+    }
+
+    let mut offset = PNG_SIGNATURE.len();
+    while offset < input.len() {
+        if input.len() - offset < 12 {
+            return Err("png chunk header is truncated".to_string());
+        }
+        let length = u32::from_be_bytes([
+            input[offset],
+            input[offset + 1],
+            input[offset + 2],
+            input[offset + 3],
+        ]) as usize;
+        let chunk_type = &input[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or_else(|| "png chunk byte size overflowed usize".to_string())?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| "png chunk byte size overflowed usize".to_string())?;
+        if crc_end > input.len() {
+            return Err("png chunk data is truncated".to_string());
+        }
+
+        let mut crc = crc32_update(u32::MAX, chunk_type);
+        crc = crc32_update(crc, &input[data_start..data_end]);
+        crc = !crc;
+        let stored = u32::from_be_bytes([
+            input[data_end],
+            input[data_end + 1],
+            input[data_end + 2],
+            input[data_end + 3],
+        ]);
+        if crc != stored {
+            return Err(format!(
+                "png chunk {} CRC mismatch",
+                String::from_utf8_lossy(chunk_type)
+            ));
+        }
+
+        offset = crc_end;
+        if chunk_type == b"IEND" {
+            if offset != input.len() {
+                return Err("png has trailing bytes after IEND".to_string());
+            }
+            return Ok(());
+        }
+    }
+    Err("png IEND chunk is missing".to_string())
+}
+
+fn is_srgb_chromaticities(chromaticities: png::SourceChromaticities) -> bool {
+    chromaticities.white.0.into_scaled() == 31_270
+        && chromaticities.white.1.into_scaled() == 32_900
+        && chromaticities.red.0.into_scaled() == 64_000
+        && chromaticities.red.1.into_scaled() == 33_000
+        && chromaticities.green.0.into_scaled() == 30_000
+        && chromaticities.green.1.into_scaled() == 60_000
+        && chromaticities.blue.0.into_scaled() == 15_000
+        && chromaticities.blue.1.into_scaled() == 6_000
+}
+
+fn validate_png_color_space(info: &png::Info<'_>) -> Result<(), String> {
+    if let Some(cicp) = info.coding_independent_code_points {
+        let srgb_cicp = cicp.color_primaries == 1
+            && cicp.transfer_function == 13
+            && cicp.matrix_coefficients == 0
+            && cicp.is_video_full_range_image;
+        return if srgb_cicp {
+            Ok(())
+        } else {
+            Err("png cICP color space is not sRGB".to_string())
+        };
+    }
+    if info.icc_profile.is_some() {
+        return Err("png ICC color profiles are unsupported".to_string());
+    }
+    if info.srgb.is_some() {
+        return Ok(());
+    }
+    if let Some(gamma) = info.gama_chunk {
+        if gamma.into_scaled() != 45_455 {
+            return Err("png gAMA color space is not sRGB".to_string());
+        }
+    }
+    if let Some(chromaticities) = info.chrm_chunk {
+        if !is_srgb_chromaticities(chromaticities) {
+            return Err("png cHRM color space is not sRGB".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_png_output(output: &OutputInfo, width: u32, height: u32) -> Result<(), String> {
+    if output.width != width || output.height != height {
+        return Err(format!(
+            "png output dimensions {}x{} do not match header {width}x{height}",
+            output.width, output.height
+        ));
+    }
+    if output.bit_depth != BitDepth::Eight {
+        return Err("png output bit depth is not 8".to_string());
+    }
+    let expected_line_size = width as usize * output.color_type.samples();
+    if output.line_size != expected_line_size {
+        return Err(format!(
+            "png output line size {} does not match expected {expected_line_size}",
+            output.line_size
+        ));
+    }
+    Ok(())
+}
+
+fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> Result<(), String> {
+    validate_png_output(output, frame.width(), frame.height())?;
+    let height = output.height as usize;
+    let needed = output
+        .line_size
+        .checked_mul(height)
+        .ok_or_else(|| "png output byte size overflowed usize".to_string())?;
+    if decoded.len() < needed {
+        return Err(format!(
+            "png output byte length {} is shorter than expected {needed}",
+            decoded.len()
+        ));
+    }
+    let decoded = &decoded[..needed];
+    let target = frame.bytes_mut();
+    match output.color_type {
+        ColorType::Rgba => target.copy_from_slice(decoded),
+        ColorType::Rgb => {
+            for (source, target) in decoded
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0.iter_mut())
+            {
+                target[..3].copy_from_slice(source);
+                target[3] = 255;
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            for (source, target) in decoded
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0.iter_mut())
+            {
+                target[0] = source[0];
+                target[1] = source[0];
+                target[2] = source[0];
+                target[3] = source[1];
+            }
+        }
+        ColorType::Grayscale => {
+            for (source, target) in decoded.iter().zip(target.as_chunks_mut::<4>().0.iter_mut()) {
+                target[0] = *source;
+                target[1] = *source;
+                target[2] = *source;
+                target[3] = 255;
+            }
+        }
+        ColorType::Indexed => {
+            return Err("png output color type indexed is unsupported".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Decode a non-animated PNG asset into a bounded tightly packed RGBA8 frame.
+///
+/// Dimensions are checked against the canvas axis and pixel-count limits before
+/// allocating frame storage. The decoder normalizes palette, low-bit-depth and
+/// 16-bit inputs to eight bits per channel, expands missing alpha to opaque,
+/// and converts grayscale outputs to RGB. Malformed input returns an error
+/// naming the PNG field or decoding stage rather than panicking. Explicit non-sRGB
+/// color metadata is rejected instead of being misinterpreted as sRGB.
+pub fn decode_png_rgba(input: &[u8]) -> Result<Frame, String> {
+    if input.is_empty() {
+        return Err("png input is empty".to_string());
+    }
+    validate_png_chunk_crcs(input)?;
+
+    let mut decoder = Decoder::new_with_limits(
+        Cursor::new(input),
+        Limits {
+            bytes: PNG_DECODER_LIMIT_BYTES,
+        },
+    );
+    decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
+    let (width, height) = decoder
+        .read_header_info()
+        .map_err(|err| format!("png header: {err}"))?
+        .size();
+    validate_dimensions(width, height, "png")?;
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("png metadata: {err}"))?;
+    if reader.info().animation_control().is_some() {
+        return Err("png animation is unsupported".to_string());
+    }
+    validate_png_color_space(reader.info())?;
+
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != BitDepth::Eight {
+        return Err("png output bit depth is not 8".to_string());
+    }
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "png output byte size overflowed usize".to_string())?;
+    let mut frame = Frame::new(width, height).map_err(|err| format!("png frame: {err}"))?;
+
+    if color_type == ColorType::Rgba && output_len == frame.bytes().len() {
+        let output = reader
+            .next_frame(frame.bytes_mut())
+            .map_err(|err| format!("png image data: {err}"))?;
+        validate_png_output(&output, width, height)?;
+    } else {
+        let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(output_len)
+            .map_err(|err| format!("png output allocation failed for {output_len} bytes: {err}"))?;
+        decoded.resize(output_len, 0);
+        let output = reader
+            .next_frame(&mut decoded)
+            .map_err(|err| format!("png image data: {err}"))?;
+        expand_png_output(&decoded, &output, &mut frame)?;
+    }
+    reader
+        .finish()
+        .map_err(|err| format!("png trailer: {err}"))?;
+    Ok(frame)
 }
 
 /// Scale tightly packed RGBA8 pixels with nearest-neighbor sampling.
