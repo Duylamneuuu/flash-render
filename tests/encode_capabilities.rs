@@ -1,10 +1,14 @@
 use flash_render::encode::{probe_encoder_capabilities, probe_encoder_capabilities_with_timeout};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static FAKE_FFMPEG_SERIAL: Mutex<()> = Mutex::new(());
 
 fn test_root(name: &str) -> PathBuf {
     let root = env::temp_dir().join(format!(
@@ -18,10 +22,16 @@ fn test_root(name: &str) -> PathBuf {
 
 fn write_fake_ffmpeg(root: &std::path::Path, body: &str) -> PathBuf {
     let path = root.join("fake ffmpeg");
-    fs::write(&path, body).unwrap();
-    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    let temporary = root.join("fake ffmpeg.tmp");
+    {
+        let mut file = fs::File::create(&temporary).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+    let mut permissions = fs::metadata(&temporary).unwrap().permissions();
     permissions.set_mode(0o755);
-    fs::set_permissions(&path, permissions).unwrap();
+    fs::set_permissions(&temporary, permissions).unwrap();
+    fs::rename(&temporary, &path).unwrap();
     path
 }
 
@@ -41,6 +51,7 @@ esac
 
 #[test]
 fn probes_version_and_codec_availability_from_explicit_program() {
+    let _serial = FAKE_FFMPEG_SERIAL.lock().unwrap();
     let root = test_root("success");
     let fake = write_fake_ffmpeg(&root, fake_with_codecs());
 
@@ -75,6 +86,7 @@ fn missing_ffmpeg_error_is_actionable_and_returns_promptly() {
 
 #[test]
 fn unavailable_codec_error_tells_caller_to_install_or_choose_codec() {
+    let _serial = FAKE_FFMPEG_SERIAL.lock().unwrap();
     let root = test_root("unavailable");
     let fake = write_fake_ffmpeg(&root, fake_with_codecs());
     let capabilities = probe_encoder_capabilities(&fake).unwrap();
@@ -92,6 +104,7 @@ fn unavailable_codec_error_tells_caller_to_install_or_choose_codec() {
 
 #[test]
 fn hung_probe_is_killed_reaped_and_reported_before_the_test_budget() {
+    let _serial = FAKE_FFMPEG_SERIAL.lock().unwrap();
     let root = test_root("hung");
     let fake = write_fake_ffmpeg(
         &root,
@@ -112,6 +125,7 @@ fn hung_probe_is_killed_reaped_and_reported_before_the_test_budget() {
 
 #[test]
 fn nonzero_and_malformed_probe_outputs_are_actionable_errors() {
+    let _serial = FAKE_FFMPEG_SERIAL.lock().unwrap();
     let root = test_root("malformed");
     let failing = write_fake_ffmpeg(&root, "#!/bin/sh\necho bad codec database >&2\nexit 9\n");
     let err = probe_encoder_capabilities(&failing).unwrap_err();
@@ -135,6 +149,7 @@ fn nonzero_and_malformed_probe_outputs_are_actionable_errors() {
 
 #[test]
 fn legend_rows_are_not_codecs_and_legend_only_output_fails() {
+    let _serial = FAKE_FFMPEG_SERIAL.lock().unwrap();
     let root = test_root("legend");
     let fake = write_fake_ffmpeg(
         &root,
