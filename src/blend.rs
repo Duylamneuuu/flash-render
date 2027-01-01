@@ -8,7 +8,11 @@
 //! Row composition clips a tightly packed source row against a tightly packed
 //! destination row. A global opacity scales source alpha before the same
 //! scalar source-over calculation is applied pixel by pixel, so byte output
-//! remains directly comparable with [`over`].
+//! remains directly comparable with scalar pixel composition.
+//!
+//! Multiply blending uses the standard separable multiply blend formula in
+//! straight sRGB code space. Isolated group opacity is represented by applying
+//! opacity once when the already-composited group is blended into its parent.
 
 /// Compose `src` over `dst` as straight RGBA8 pixels.
 ///
@@ -39,6 +43,58 @@ pub fn over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         out[channel] = ((color_numerator + alpha_numerator / 2) / alpha_numerator) as u8;
     }
     out
+}
+
+/// Blend modes supported for row and group composition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlendMode {
+    /// Standard source-over alpha composition.
+    SourceOver,
+    /// Separable multiply color blending composed with source-over alpha.
+    Multiply,
+}
+
+/// Compose `src` over `dst` with multiply color blending.
+///
+/// This uses the standard separable blend-mode equation in straight sRGB code
+/// space: the multiply result is visible inside both alphas, the source color
+/// shows where the destination is transparent, and the destination color shows
+/// where the source is transparent. Arithmetic uses exact `u64` intermediates
+/// over quantized byte values and rounds each straight output channel to the
+/// nearest integer. Zero output alpha is canonical transparent black.
+pub fn multiply(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let src_alpha = u32::from(src[3]);
+    let dst_alpha = u32::from(dst[3]);
+    let alpha_numerator = src_alpha * 255 + dst_alpha * (255 - src_alpha);
+    if alpha_numerator == 0 {
+        return [0, 0, 0, 0];
+    }
+    let alpha = ((alpha_numerator + 127) / 255) as u8;
+
+    // With normalized straight colors, the premultiplied blended color is
+    // as*ab*(cs*cb) + as*(1-ab)*cs + ab*(1-as)*cb. In units of 1/255^4
+    // the numerator below is exact. Dividing by output alpha and multiplying
+    // by 255 for a byte leaves denominator 255*alpha_numerator.
+    let denominator = u64::from(alpha_numerator) * 255;
+    let mut out = [0, 0, 0, alpha];
+    for channel in 0..3 {
+        let s = u64::from(src[channel]);
+        let d = u64::from(dst[channel]);
+        let sa = u64::from(src_alpha);
+        let da = u64::from(dst_alpha);
+        let color_numerator =
+            sa * da * s * d + sa * (255 - da) * s * 255 + da * (255 - sa) * d * 255;
+        out[channel] = ((color_numerator + denominator / 2) / denominator) as u8;
+    }
+    out
+}
+
+/// Compose `src` over `dst` with the selected blend mode.
+pub fn blend(mode: BlendMode, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    match mode {
+        BlendMode::SourceOver => over(src, dst),
+        BlendMode::Multiply => multiply(src, dst),
+    }
 }
 
 fn scale_opacity(alpha: u8, opacity: u8) -> u8 {
@@ -78,6 +134,29 @@ pub fn composite_row_clipped(
     source: &[u8],
     opacity: u8,
 ) -> Result<usize, String> {
+    composite_row_mode_clipped(
+        destination,
+        destination_x,
+        source,
+        opacity,
+        BlendMode::SourceOver,
+    )
+}
+
+/// Composite a tightly packed RGBA source row with clipping, global opacity
+/// and the selected blend mode.
+///
+/// This is the row-level form of isolated group compositing: child shapes are
+/// first composited into the source row without group opacity, then this
+/// function scales source alpha once and blends the row into its parent.
+/// Passing [`BlendMode::SourceOver`] is exactly [`composite_row_clipped`].
+pub fn composite_row_mode_clipped(
+    destination: &mut [u8],
+    destination_x: i32,
+    source: &[u8],
+    opacity: u8,
+    mode: BlendMode,
+) -> Result<usize, String> {
     let destination_pixels = row_pixels(destination, "destination")?;
     let source_pixels = row_pixels(source, "source")?;
     if destination_pixels == 0 || source_pixels == 0 {
@@ -103,7 +182,7 @@ pub fn composite_row_clipped(
         src[3] = scale_opacity(src[3], opacity);
         let mut dst = [0; 4];
         dst.copy_from_slice(&destination[destination_index..destination_index + 4]);
-        let out = over(src, dst);
+        let out = blend(mode, src, dst);
         destination[destination_index..destination_index + 4].copy_from_slice(&out);
     }
     Ok((end - first) as usize)
