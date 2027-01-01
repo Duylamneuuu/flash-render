@@ -9,6 +9,9 @@ default-run = "flash"
 name = "flash"
 path = "src/main.rs"
 
+[dependencies]
+png = "0.18"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
