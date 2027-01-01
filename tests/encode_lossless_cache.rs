@@ -187,6 +187,27 @@ fn failed_write_preserves_previously_published_good_entry() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn writable_unreadable_directory_can_publish_without_false_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = test_root("write-execute-only");
+    let mut permissions = fs::metadata(&root).unwrap().permissions();
+    permissions.set_mode(0o333);
+    fs::set_permissions(&root, permissions).unwrap();
+
+    let cache = LosslessFrameCache::new(2, 2, &root).unwrap();
+    let frame = probe_frame(2, 2);
+    cache.write_frame(2, &frame).unwrap();
+
+    let mut permissions = fs::metadata(&root).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&root, permissions).unwrap();
+    assert_eq!(cache.read_frame(2).unwrap(), frame);
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn dimensions_and_existing_cache_root_are_validated() {
     let root = test_root("validation");

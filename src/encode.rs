@@ -517,14 +517,6 @@ impl LosslessFrameCache {
                 final_path.display()
             ));
         }
-        fs::File::open(&self.cache_root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                format!(
-                    "failed to synchronize cache directory {}: {error}",
-                    self.cache_root.display()
-                )
-            })?;
         Ok(final_path)
     }
 
