@@ -13,28 +13,35 @@ class ReviewGate(unittest.TestCase):
     def setUp(self):
         self.check = dict(context="Devin Review", state="SUCCESS",
                           targetUrl="https://app.devin.ai/review/duylamneuuu/flash-render/pull/98")
-        self.summary = dict(author=dict(login="app/devin-ai-integration"), createdAt="2027-01-01",
+        self.summary = dict(user=dict(id=158243242), updated_at="2027-01-01T00:00:00Z",
                             body="## ✅ Devin Review: No Issues Found\n<!-- devin-review-summary -->")
         self.pr = dict(number=98, author=dict(login="app/devin-ai-integration"),
                        comments=[self.summary], statusCheckRollup=[self.check])
 
+    def check_review(self, pr, head_time=0):
+        with patch("ship.subprocess.check_output", return_value=json.dumps(pr["comments"])):
+            return ship.reviewed(pr, head_time)
+
+    def test_reject_stale_summary(self):
+        self.assertFalse(self.check_review(self.pr, 1800000000))
+
     def test_no_findings(self):
-        self.assertTrue(ship.reviewed(self.pr))
+        self.assertTrue(self.check_review(self.pr))
 
     def test_success_with_finding_or_missing_summary(self):
-        self.pr["comments"].append(dict(self.summary, createdAt="2027-01-02",
+        self.pr["comments"].append(dict(self.summary, updated_at="2027-01-02T00:00:00Z",
             body="Found 1 potential issue.\n<!-- devin-review-summary -->"))
-        self.assertFalse(ship.reviewed(self.pr))
+        self.assertFalse(self.check_review(self.pr))
         self.pr["comments"] = []
-        self.assertFalse(ship.reviewed(self.pr))
+        self.assertFalse(self.check_review(self.pr))
 
     def test_untrusted_author_or_pending_check(self):
-        self.assertFalse(ship.reviewed(dict(self.pr, author=dict(login="outside"))))
+        self.assertFalse(self.check_review(dict(self.pr, author=dict(login="outside"))))
         self.check["state"] = "PENDING"
-        self.assertFalse(ship.reviewed(self.pr))
+        self.assertFalse(self.check_review(self.pr))
         self.check["state"] = "SUCCESS"
-        self.summary["author"]["login"] = "outside"
-        self.assertFalse(ship.reviewed(self.pr))
+        self.summary["user"]["id"] = 42
+        self.assertFalse(self.check_review(self.pr))
 
     @patch("ship.subprocess.check_output")
     def test_threads_and_head(self, command):
