@@ -2,6 +2,10 @@
 //!
 //! The canvas lane owns frame dimensions and byte layout. Frames are straight
 //! RGBA8, sRGB, row-major, with four bytes per pixel and no row padding.
+//!
+//! Subview composition uses the blend lane's scalar source-over row math.
+//! Scratch buffers are explicitly prepared before reuse so pixels from an
+//! earlier frame cannot leak into the next composition.
 
 /// Maximum width or height accepted for one frame.
 pub const MAX_AXIS: u32 = 8192;
@@ -186,10 +190,97 @@ impl Frame {
         copied
     }
 
+    /// Composite a source subview over this frame with clipping and global
+    /// opacity, returning the number of overlapping pixels processed.
+    ///
+    /// Source pixel `(0, 0)` is placed at `(dst_x, dst_y)`; negative and
+    /// positive overflow are clipped at this frame's edges. Each visible row
+    /// uses [`crate::blend::composite_row_clipped`], so byte output matches
+    /// scalar source-over composition exactly. Fully offscreen subviews are
+    /// valid no-ops.
+    pub fn composite_subview(
+        &mut self,
+        source: &Frame,
+        dst_x: i32,
+        dst_y: i32,
+        opacity: u8,
+    ) -> usize {
+        let dst_y64 = i64::from(dst_y);
+        let source_y_start = (-dst_y64).max(0);
+        let source_y_end = i64::from(source.height).min(i64::from(self.height) - dst_y64);
+        if source_y_end <= source_y_start {
+            return 0;
+        }
+
+        let row_len = self.width as usize * BYTES_PER_PIXEL;
+        let source_row_len = source.width as usize * BYTES_PER_PIXEL;
+        let mut composited = 0;
+        for source_y in source_y_start..source_y_end {
+            let out_y = dst_y64 + source_y;
+            let source_index = source_y as usize * source_row_len;
+            let dest_index = out_y as usize * row_len;
+            let source_row = &source.bytes[source_index..source_index + source_row_len];
+            let dest_row = &mut self.bytes[dest_index..dest_index + row_len];
+            composited += crate::blend::composite_row_clipped(dest_row, dst_x, source_row, opacity)
+                .expect("frame row layout always satisfies row composition invariants");
+        }
+        composited
+    }
+
     fn pixel_index(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.width || y >= self.height {
             return None;
         }
         Some((y as usize * self.width as usize + x as usize) * BYTES_PER_PIXEL)
+    }
+}
+
+/// Reusable storage for temporary subview frames.
+///
+/// Calling [`ScratchBuffer::prepare`] is mandatory before reuse. When the
+/// requested dimensions match the existing frame, its allocation is retained
+/// and every byte is zeroed; otherwise a new bounded zeroed frame is installed
+/// only after validation succeeds. This makes stale pixels impossible to read
+/// through the scratch buffer even when a caller reuses it across frames.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScratchBuffer {
+    frame: Option<Frame>,
+}
+
+impl ScratchBuffer {
+    /// Create an empty scratch buffer with no allocation.
+    pub fn new() -> ScratchBuffer {
+        ScratchBuffer { frame: None }
+    }
+
+    /// Immutable access to the currently prepared frame, if one exists.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
+    }
+
+    /// Prepare a zeroed frame of the requested dimensions for reuse.
+    ///
+    /// Same-size reuse preserves the existing allocation but clears all bytes.
+    /// Failed dimension validation leaves any previously prepared frame
+    /// untouched. The returned frame is guaranteed not to contain bytes from
+    /// earlier uses.
+    pub fn prepare(&mut self, width: u32, height: u32) -> Result<&mut Frame, String> {
+        let same_size = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.width == width && frame.height == height);
+        if same_size {
+            let frame = self
+                .frame
+                .as_mut()
+                .expect("same-size scratch frame must exist");
+            frame.bytes.fill(0);
+        } else {
+            self.frame = Some(Frame::new(width, height)?);
+        }
+        Ok(self
+            .frame
+            .as_mut()
+            .expect("scratch frame exists after preparation"))
     }
 }
