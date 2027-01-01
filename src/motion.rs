@@ -81,7 +81,9 @@ pub fn sample(keys: &[(u32, f64)], frame: u32) -> Result<f64, String> {
     let mut previous_frame = None;
     for (key_frame, value) in keys {
         if !value.is_finite() {
-            return Err(format!("keyframe value at frame {key_frame} must be finite"));
+            return Err(format!(
+                "keyframe value at frame {key_frame} must be finite"
+            ));
         }
         if let Some(previous) = previous_frame {
             if *key_frame <= previous {
@@ -120,7 +122,9 @@ pub fn snap_rect_origin(value: f64) -> Result<i32, String> {
     }
     let floored = value.floor();
     if floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
-        return Err(format!("rect origin {value} outside i32 after rounding down"));
+        return Err(format!(
+            "rect origin {value} outside i32 after rounding down"
+        ));
     }
     Ok(floored as i32)
 }
