@@ -13,6 +13,12 @@
 //! Multiply blending uses the standard separable multiply blend formula in
 //! straight sRGB code space. Isolated group opacity is represented by applying
 //! opacity once when the already-composited group is blended into its parent.
+//!
+//! Release-candidate cross-check policy: `tests/blend_reference_corpus.rs`
+//! replays a fixed deterministic corpus against an independently written slow
+//! exact-rational implementation. Production arithmetic and that reference
+//! round the same exact mathematical values to the nearest integer, so the
+//! documented tolerance for every corpus channel is zero RGBA code values.
 
 #[inline]
 fn over_opaque_destination_channel(src_color: u8, dst_color: u8, src_alpha: u8) -> u8 {
