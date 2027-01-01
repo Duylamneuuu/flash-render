@@ -72,4 +72,198 @@ impl Rect {
             height,
         })
     }
+
+    /// Transform this rectangle and return its conservative end-exclusive
+    /// integer bounds.
+    pub fn transformed_bounds(&self, transform: &AffineTransform) -> Result<Rect, String> {
+        transform.transform_rect_bounds(self)
+    }
+}
+
+/// A finite 2D affine transform using the matrix convention
+/// `x' = a*x + c*y + e` and `y' = b*x + d*y + f`.
+///
+/// Transform coefficients are `f64` because rotation, scaling and inverse
+/// matrices are not generally integral. Forward transforms may be singular;
+/// singularity is reported explicitly by [`AffineTransform::inverse`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AffineTransform {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl AffineTransform {
+    /// The identity transform.
+    pub const IDENTITY: AffineTransform = AffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    /// Create a transform with finite coefficients.
+    pub fn new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Result<Self, String> {
+        let transform = AffineTransform { a, b, c, d, e, f };
+        transform.validate()?;
+        Ok(transform)
+    }
+
+    /// Create a translation by `(tx, ty)`.
+    pub fn translation(tx: f64, ty: f64) -> Result<Self, String> {
+        Self::new(1.0, 0.0, 0.0, 1.0, tx, ty)
+    }
+
+    /// Create an axis-aligned scaling transform.
+    pub fn scaling(sx: f64, sy: f64) -> Result<Self, String> {
+        Self::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
+    }
+
+    /// Create a counter-clockwise rotation in radians.
+    pub fn rotation(radians: f64) -> Result<Self, String> {
+        if !radians.is_finite() {
+            return Err("rotation angle must be finite".to_string());
+        }
+        Self::new(
+            radians.cos(),
+            radians.sin(),
+            -radians.sin(),
+            radians.cos(),
+            0.0,
+            0.0,
+        )
+    }
+
+    /// Matrix determinant `a*d - b*c`.
+    pub fn determinant(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    /// Compose this transform with `next`, applying `self` first and `next`
+    /// second. Returns an error if the composed coefficients are not finite.
+    pub fn then(&self, next: &AffineTransform) -> Result<AffineTransform, String> {
+        AffineTransform::new(
+            next.a * self.a + next.c * self.b,
+            next.b * self.a + next.d * self.b,
+            next.a * self.c + next.c * self.d,
+            next.b * self.c + next.d * self.d,
+            next.a * self.e + next.c * self.f + next.e,
+            next.b * self.e + next.d * self.f + next.f,
+        )
+        .map_err(|_| "composed affine transform is not finite".to_string())
+    }
+
+    /// Return the inverse transform, or an explicit error for a singular or
+    /// numerically unrepresentable matrix.
+    pub fn inverse(&self) -> Result<AffineTransform, String> {
+        let determinant = self.determinant();
+        if determinant == 0.0 {
+            return Err("singular affine transform has no inverse".to_string());
+        }
+        if !determinant.is_finite() {
+            return Err("affine transform determinant is not finite".to_string());
+        }
+        let inverse_a = self.d / determinant;
+        let inverse_b = -self.b / determinant;
+        let inverse_c = -self.c / determinant;
+        let inverse_d = self.a / determinant;
+        let inverse_e = -(inverse_a * self.e + inverse_c * self.f);
+        let inverse_f = -(inverse_b * self.e + inverse_d * self.f);
+        AffineTransform::new(
+            inverse_a, inverse_b, inverse_c, inverse_d, inverse_e, inverse_f,
+        )
+        .map_err(|_| "affine transform inverse is not finite".to_string())
+    }
+
+    /// Transform one finite point.
+    pub fn transform_point(&self, x: f64, y: f64) -> Result<(f64, f64), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("point coordinates must be finite".to_string());
+        }
+        let out_x = self.a * x + self.c * y + self.e;
+        let out_y = self.b * x + self.d * y + self.f;
+        if !out_x.is_finite() || !out_y.is_finite() {
+            return Err("transformed point is not finite".to_string());
+        }
+        Ok((out_x, out_y))
+    }
+
+    /// Transform the four continuous rectangle corners and return the smallest
+    /// end-exclusive integer rectangle containing their bounds.
+    ///
+    /// Coordinates within a small roundoff tolerance of an integer are snapped
+    /// before flooring/ceiling so exact translations, scales and inverse round
+    /// trips do not grow by one pixel. The result errors if any transformed
+    /// coordinate is non-finite, its origin leaves the signed `i32` range, or
+    /// its width/height exceeds `u32`.
+    pub fn transform_rect_bounds(&self, rect: &Rect) -> Result<Rect, String> {
+        let x0 = f64::from(rect.x);
+        let y0 = f64::from(rect.y);
+        let x1 = rect.end_x() as f64;
+        let y1 = rect.end_y() as f64;
+        let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            let (x, y) = self.transform_point(x, y)?;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+
+        let start_x = snap_near_integer(min_x).floor();
+        let start_y = snap_near_integer(min_y).floor();
+        let end_x = snap_near_integer(max_x).ceil();
+        let end_y = snap_near_integer(max_y).ceil();
+        if start_x < f64::from(i32::MIN)
+            || start_x > f64::from(i32::MAX)
+            || start_y < f64::from(i32::MIN)
+            || start_y > f64::from(i32::MAX)
+        {
+            return Err("transformed rectangle origin is outside i32 range".to_string());
+        }
+        let width = end_x - start_x;
+        let height = end_y - start_y;
+        if !(0.0..=f64::from(u32::MAX)).contains(&width)
+            || !(0.0..=f64::from(u32::MAX)).contains(&height)
+        {
+            return Err("transformed rectangle dimensions exceed u32 range".to_string());
+        }
+
+        Ok(Rect {
+            x: start_x as i32,
+            y: start_y as i32,
+            width: width as u32,
+            height: height as u32,
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if [self.a, self.b, self.c, self.d, self.e, self.f]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            Ok(())
+        } else {
+            Err("affine transform coefficients must be finite".to_string())
+        }
+    }
+}
+
+fn snap_near_integer(value: f64) -> f64 {
+    let rounded = value.round();
+    let tolerance = 1e-12 * value.abs().max(1.0);
+    if (value - rounded).abs() <= tolerance {
+        rounded
+    } else {
+        value
+    }
 }
