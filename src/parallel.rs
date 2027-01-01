@@ -1,13 +1,17 @@
-//! Bounded ordered frame scheduling.
+//! Bounded ordered frame scheduling and execution.
 //!
-//! This module is an executor-agnostic state machine. Producers receive frame
-//! numbers in ascending issue order and may complete them out of order, while
-//! the scheduler buffers completed jobs only up to a fixed in-flight bound and
-//! emits contiguous results to one ordered sink. A failed job is surfaced at
-//! its exact ordered position and terminates the schedule instead of being
-//! silently skipped or reordered.
+//! Producers receive frame numbers in ascending issue order and may complete
+//! them out of order, while completed jobs count against a fixed in-flight
+//! bound until the ordered sink can release their buffers. A failed job is
+//! surfaced at its exact ordered position and terminates the schedule instead
+//! of being silently skipped or reordered. The threaded executor uses only
+//! `std`, catches producer panics, and supports cooperative cancellation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 
 /// One frame result released in presentation order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -215,4 +219,263 @@ impl<T> OrderedFrameScheduler<T> {
         }
         emissions
     }
+}
+
+/// Cooperative cancellation shared by an executor and its render callbacks.
+///
+/// Cancelling one clone is visible to every clone. Cancellation is graceful:
+/// the executor stops issuing new frames and drains already issued frames in
+/// order. Rust cannot kill a running thread, so long render callbacks should
+/// inspect [`CancellationToken::is_cancelled`] at safe interruption points.
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Create an uncancelled token.
+    pub fn new() -> Self {
+        CancellationToken {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Request cancellation for every clone of this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Bounds for the threaded frame executor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParallelExecutorConfig {
+    workers: usize,
+    max_inflight: usize,
+}
+
+impl ParallelExecutorConfig {
+    /// Create a non-zero worker count and in-flight buffer bound.
+    pub fn new(workers: usize, max_inflight: usize) -> Result<Self, String> {
+        if workers == 0 {
+            return Err("workers must be greater than zero".to_string());
+        }
+        if max_inflight == 0 {
+            return Err("max_inflight must be greater than zero".to_string());
+        }
+        Ok(ParallelExecutorConfig {
+            workers,
+            max_inflight,
+        })
+    }
+
+    /// Maximum worker threads used for rendering.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Maximum issued frames whose results or in-progress work remain live.
+    pub fn max_inflight(&self) -> usize {
+        self.max_inflight
+    }
+}
+
+enum WorkerRequest {
+    Render(u32),
+    Stop,
+}
+
+struct WorkerCompletion<T> {
+    worker: usize,
+    frame: u32,
+    result: Result<T, String>,
+}
+
+/// Execute independent frame render callbacks on a bounded worker pool.
+///
+/// Frames are issued in ascending order to at most `config.workers()` scoped
+/// threads. Completed results count against `config.max_inflight()` until they
+/// are emitted, so a slow first frame cannot cause unbounded buffering. `sink`
+/// runs on the calling thread and receives contiguous results in presentation
+/// order. A producer error or panic is delivered at its exact ordered position
+/// as the final emission, then returned as an error by this function. A sink
+/// error also cancels remaining work.
+///
+/// Cancellation stops issuing new frames but drains already issued frames in
+/// order. Because thread cancellation in Rust is cooperative, render callbacks
+/// receive a token and long-running work should check it. If every frame was
+/// already issued before cancellation, the drained schedule may still complete
+/// successfully.
+pub fn execute_parallel_frames<T, R, S>(
+    frame_count: u32,
+    config: ParallelExecutorConfig,
+    cancellation: CancellationToken,
+    render: R,
+    mut sink: S,
+) -> Result<(), String>
+where
+    T: Send,
+    R: Fn(u32, CancellationToken) -> Result<T, String> + Sync,
+    S: FnMut(u32, Result<T, String>) -> Result<(), String>,
+{
+    if frame_count == 0 {
+        return Err("frame_count must be greater than zero".to_string());
+    }
+
+    let worker_count = config.workers.min(frame_count as usize);
+    let (result_tx, result_rx) = mpsc::channel::<WorkerCompletion<T>>();
+    let mut worker_senders = Vec::with_capacity(worker_count);
+    let mut idle_workers = VecDeque::new();
+    let render = &render;
+
+    thread::scope(|scope| {
+        for worker in 0..worker_count {
+            let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
+            worker_senders.push(request_tx);
+            idle_workers.push_back(worker);
+            let worker_result_tx = result_tx.clone();
+            let worker_cancellation = cancellation.clone();
+            scope.spawn(move || {
+                while let Ok(request) = request_rx.recv() {
+                    match request {
+                        WorkerRequest::Stop => break,
+                        WorkerRequest::Render(frame) => {
+                            let job_cancellation = worker_cancellation.clone();
+                            let result =
+                                catch_unwind(AssertUnwindSafe(|| render(frame, job_cancellation)))
+                                    .unwrap_or_else(|_| {
+                                        Err(format!("frame {frame} panicked during rendering"))
+                                    });
+                            if worker_result_tx
+                                .send(WorkerCompletion {
+                                    worker,
+                                    frame,
+                                    result,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(result_tx);
+
+        let mut pending: BTreeMap<u32, Result<T, String>> = BTreeMap::new();
+        let mut next_issue = 0_u32;
+        let mut next_output = 0_u32;
+        let mut live_frames = 0_usize;
+        let mut awaiting_completion = 0_usize;
+        let mut stop_issue = false;
+        let mut terminal_error = None;
+
+        while next_output < frame_count && terminal_error.is_none() {
+            while terminal_error.is_none()
+                && !stop_issue
+                && !cancellation.is_cancelled()
+                && next_issue < frame_count
+                && live_frames < config.max_inflight
+            {
+                let Some(worker) = idle_workers.pop_front() else {
+                    break;
+                };
+                if worker_senders[worker]
+                    .send(WorkerRequest::Render(next_issue))
+                    .is_err()
+                {
+                    terminal_error = Some(format!(
+                        "worker {worker} disconnected before frame {next_issue}"
+                    ));
+                    break;
+                }
+                next_issue += 1;
+                live_frames += 1;
+                awaiting_completion += 1;
+            }
+
+            let mut drained_any = false;
+            while terminal_error.is_none() {
+                let Some(result) = pending.remove(&next_output) else {
+                    break;
+                };
+                drained_any = true;
+                live_frames -= 1;
+                let frame = next_output;
+                next_output += 1;
+                let producer_error = result.as_ref().err().cloned();
+                if let Err(message) = sink(frame, result) {
+                    terminal_error = Some(format!("sink failed at frame {frame}: {message}"));
+                    cancellation.cancel();
+                    break;
+                }
+                if let Some(message) = producer_error {
+                    terminal_error = Some(format!("frame {frame} failed: {message}"));
+                    cancellation.cancel();
+                    break;
+                }
+            }
+            if drained_any {
+                continue;
+            }
+
+            if terminal_error.is_some() || next_output >= frame_count {
+                break;
+            }
+            if awaiting_completion == 0 {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                terminal_error = Some(format!(
+                    "parallel executor stalled before frame {next_output}"
+                ));
+                break;
+            }
+
+            let completion = match result_rx.recv() {
+                Ok(completion) => completion,
+                Err(_) => {
+                    terminal_error = Some(
+                        "parallel workers disconnected before all frames completed".to_string(),
+                    );
+                    break;
+                }
+            };
+            awaiting_completion -= 1;
+            idle_workers.push_back(completion.worker);
+            if completion.result.is_err() {
+                stop_issue = true;
+            }
+            pending.insert(completion.frame, completion.result);
+        }
+
+        for sender in &worker_senders {
+            let _ = sender.send(WorkerRequest::Stop);
+        }
+
+        if let Some(message) = terminal_error {
+            Err(message)
+        } else if next_output == frame_count {
+            Ok(())
+        } else if cancellation.is_cancelled() {
+            Err(format!(
+                "parallel execution cancelled before frame {next_output}"
+            ))
+        } else {
+            Err(format!(
+                "parallel executor stopped before frame {next_output}"
+            ))
+        }
+    })
 }
