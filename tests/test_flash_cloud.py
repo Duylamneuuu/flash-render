@@ -44,3 +44,11 @@ class Cloud(unittest.TestCase):
                    ["src/canvas.rs", ".flash/done/1-canvas", ".github/workflows/ci.yml"]])
         with self.assertRaisesRegex(SystemExit, "Outside authorized"):
             f.scope("1-canvas", "base", "tip")
+
+    def test_signal(self):
+        run = dict(event="push", actor=dict(id=241148414), head_repository=dict(id=1518313507),
+                   path=".github/workflows/flash-submit.yml", conclusion="success")
+        self.assertTrue(f.submitted(run))
+        for bad in [dict(actor=dict(id=42)), dict(head_repository=dict(id=1)),
+                    dict(event="pull_request"), dict(conclusion="skipped"), dict(path="wrong")]:
+            self.assertFalse(f.submitted(dict(run, **bad)))
