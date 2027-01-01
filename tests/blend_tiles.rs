@@ -64,7 +64,8 @@ fn whole_tiles_match_scalar_rows_across_odd_dimensions() {
             let source = mixed_pixels(width, height, width * height + 1);
             let destination = mixed_pixels(width, height, width * height + 9);
             let mut fast = destination.clone();
-            let pixels = composite_tile(&mut fast, &source, width as u32, height as u32, 127, mode).unwrap();
+            let pixels =
+                composite_tile(&mut fast, &source, width as u32, height as u32, 127, mode).unwrap();
             assert_eq!(pixels, width * height);
 
             let row_len = width * 4;
