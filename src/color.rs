@@ -136,6 +136,40 @@ pub fn linear_to_srgb_u8(linear: f64) -> Result<u8, String> {
     Ok((srgb * 255.0).round() as u8)
 }
 
+/// Compute WCAG relative luminance for one sRGB RGB triple.
+///
+/// RGB channels are decoded into linear light with [`srgb_u8_to_linear`] and
+/// combined as `0.2126 R + 0.7152 G + 0.0722 B`. The result is normalized to
+/// `0.0..=1.0`.
+pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    0.2126 * srgb_u8_to_linear(rgb[0])
+        + 0.7152 * srgb_u8_to_linear(rgb[1])
+        + 0.0722 * srgb_u8_to_linear(rgb[2])
+}
+
+/// Measure the WCAG contrast ratio between two solid opaque RGBA8 colors.
+///
+/// The ratio is `(lighter + 0.05) / (darker + 0.05)`, so equal colors measure
+/// `1.0` and black against white measures `21.0`. Any transparency is an
+/// error rather than being composited speculatively: this function's contract
+/// is limited to solid foreground/background pairs, and transparent input has
+/// unknown rendered contrast without more scene-composition information.
+pub fn contrast_ratio(foreground: [u8; 4], background: [u8; 4]) -> Result<f64, String> {
+    for (name, color) in [("foreground", foreground), ("background", background)] {
+        if color[3] != 255 {
+            return Err(format!(
+                "{name} alpha {} makes rendered contrast unknown; contrast requires solid opaque colors",
+                color[3]
+            ));
+        }
+    }
+    let foreground_luminance = relative_luminance([foreground[0], foreground[1], foreground[2]]);
+    let background_luminance = relative_luminance([background[0], background[1], background[2]]);
+    let lighter = foreground_luminance.max(background_luminance);
+    let darker = foreground_luminance.min(background_luminance);
+    Ok((lighter + 0.05) / (darker + 0.05))
+}
+
 /// Sample a configurable straight RGBA8 color ramp at a normalized position.
 ///
 /// Stops are `(position, color)` pairs. Positions must be finite, inside
