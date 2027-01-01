@@ -269,7 +269,11 @@ pub fn composite_tile_row(
 
     if mode == BlendMode::SourceOver
         && opacity == 255
-        && source.chunks_exact(4).all(|pixel| pixel[3] == 255)
+        && source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255)
     {
         destination.copy_from_slice(source);
         return Ok(source_pixels);
