@@ -164,3 +164,61 @@ fn extra_or_missing_positionals_are_rejected_without_panics() {
     );
     assert_eq!(error(&["wat"]), "error: unknown command 'wat'");
 }
+
+#[test]
+fn help_like_paths_after_end_of_options_are_literal() {
+    assert_eq!(
+        parse(["inspect", "--", "--help"]).unwrap(),
+        ParsedInvocation::Command(Command::Inspect(InspectArgs {
+            scene: PathBuf::from("--help"),
+            json: false,
+        }))
+    );
+    assert_eq!(
+        parse(["render", "scene.json", "--output=--help"]).unwrap(),
+        ParsedInvocation::Command(Command::Render(RenderArgs {
+            scene: PathBuf::from("scene.json"),
+            output: PathBuf::from("--help"),
+        }))
+    );
+    assert_eq!(
+        error(&["render", "scene.json", "-o", "--help"]),
+        "error: -o/--output requires an output file"
+    );
+}
+
+#[test]
+fn separated_output_options_do_not_swallow_flags_or_end_markers() {
+    for args in [
+        &["render", "scene.json", "-o", "--json"][..],
+        &["render", "scene.json", "--output", "--json"][..],
+        &["frame", "scene.json", "--at", "0", "-o", "--at=1"][..],
+        &["frame", "scene.json", "--at", "0", "-o", "--"][..],
+    ] {
+        assert_eq!(error(args), "error: -o/--output requires an output file");
+    }
+}
+
+#[test]
+fn empty_scene_and_output_paths_are_rejected() {
+    assert_eq!(
+        error(&["render", "", "-o", "out.mp4"]),
+        "error: render command requires a non-empty scene path"
+    );
+    assert_eq!(
+        error(&["frame", "", "--at", "0", "-o", "frame.png"]),
+        "error: frame command requires a non-empty scene path"
+    );
+    assert_eq!(
+        error(&["inspect", ""]),
+        "error: inspect command requires a non-empty scene path"
+    );
+    assert_eq!(
+        error(&["render", "scene.json", "-o", ""]),
+        "error: render command requires a non-empty output file"
+    );
+    assert_eq!(
+        error(&["frame", "scene.json", "--at", "0", "--output="]),
+        "error: frame command requires a non-empty output file"
+    );
+}

@@ -106,7 +106,9 @@ impl Error for ParseError {}
 ///
 /// The parser accepts `-o` and `--output` interchangeably for `render` and
 /// `frame`. Frame indices are decimal `u32` values, so negative, fractional,
-/// empty, and overflowing indices are rejected before any work starts.
+/// empty, and overflowing indices are rejected before any work starts. Help is
+/// recognized only in option positions; after `--`, a help-like token remains
+/// a literal positional path.
 pub fn parse<I, S>(args: I) -> Result<ParsedInvocation, ParseError>
 where
     I: IntoIterator<Item = S>,
@@ -116,11 +118,7 @@ where
         .into_iter()
         .map(|argument| argument.as_ref().to_owned())
         .collect();
-    if args.is_empty()
-        || args
-            .iter()
-            .any(|argument| argument == "-h" || argument == "--help")
-    {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         return Ok(ParsedInvocation::Help);
     }
     if args[0] == "help" {
@@ -136,15 +134,18 @@ where
     let command = args[0].as_str();
     let rest = &args[1..];
     match command {
-        "render" => parse_render(rest)
-            .map(Command::Render)
-            .map(ParsedInvocation::Command),
-        "frame" => parse_frame(rest)
-            .map(Command::Frame)
-            .map(ParsedInvocation::Command),
-        "inspect" => parse_inspect(rest)
-            .map(Command::Inspect)
-            .map(ParsedInvocation::Command),
+        "render" => Ok(match parse_render(rest)? {
+            Some(command) => ParsedInvocation::Command(Command::Render(command)),
+            None => ParsedInvocation::Help,
+        }),
+        "frame" => Ok(match parse_frame(rest)? {
+            Some(command) => ParsedInvocation::Command(Command::Frame(command)),
+            None => ParsedInvocation::Help,
+        }),
+        "inspect" => Ok(match parse_inspect(rest)? {
+            Some(command) => ParsedInvocation::Command(Command::Inspect(command)),
+            None => ParsedInvocation::Help,
+        }),
         _ if command.starts_with('-') => {
             Err(ParseError::new(format!("error: unknown flag '{command}'")))
         }
@@ -154,19 +155,23 @@ where
     }
 }
 
-fn parse_render(args: &[String]) -> Result<RenderArgs, ParseError> {
-    let parsed = parse_render_like(args, "render", false)?;
-    Ok(RenderArgs {
+fn parse_render(args: &[String]) -> Result<Option<RenderArgs>, ParseError> {
+    let Some(parsed) = parse_render_like(args, "render", false)? else {
+        return Ok(None);
+    };
+    Ok(Some(RenderArgs {
         scene: parsed.scene,
         output: parsed
             .output
             .ok_or_else(|| ParseError::new("error: render command requires -o <file>"))?,
-    })
+    }))
 }
 
-fn parse_frame(args: &[String]) -> Result<FrameArgs, ParseError> {
-    let parsed = parse_render_like(args, "frame", true)?;
-    Ok(FrameArgs {
+fn parse_frame(args: &[String]) -> Result<Option<FrameArgs>, ParseError> {
+    let Some(parsed) = parse_render_like(args, "frame", true)? else {
+        return Ok(None);
+    };
+    Ok(Some(FrameArgs {
         scene: parsed.scene,
         at: parsed
             .at
@@ -174,7 +179,7 @@ fn parse_frame(args: &[String]) -> Result<FrameArgs, ParseError> {
         output: parsed
             .output
             .ok_or_else(|| ParseError::new("error: frame command requires -o <file>"))?,
-    })
+    }))
 }
 
 struct RenderLike {
@@ -187,7 +192,7 @@ fn parse_render_like(
     args: &[String],
     command: &str,
     frame_index_allowed: bool,
-) -> Result<RenderLike, ParseError> {
+) -> Result<Option<RenderLike>, ParseError> {
     let mut scene: Option<PathBuf> = None;
     let mut at: Option<u32> = None;
     let mut output: Option<PathBuf> = None;
@@ -196,7 +201,9 @@ fn parse_render_like(
 
     while index < args.len() {
         let argument = args[index].as_str();
-        if !positional_only && argument == "--" {
+        if !positional_only && (argument == "-h" || argument == "--help") {
+            return Ok(None);
+        } else if !positional_only && argument == "--" {
             positional_only = true;
         } else if !positional_only && argument == "--at" {
             if at.is_some() {
@@ -228,18 +235,23 @@ fn parse_render_like(
             let value = args
                 .get(index)
                 .ok_or_else(|| ParseError::new("error: -o/--output requires an output file"))?;
-            output = Some(PathBuf::from(value));
+            if value == "--" || value.starts_with('-') {
+                return Err(ParseError::new(
+                    "error: -o/--output requires an output file",
+                ));
+            }
+            output = Some(parse_output_path(value, command)?);
         } else if !positional_only && argument.starts_with("--output=") {
             if output.is_some() {
                 return Err(ParseError::new(
                     "error: output option provided more than once",
                 ));
             }
-            output = Some(PathBuf::from(&argument[9..]));
+            output = Some(parse_output_path(&argument[9..], command)?);
         } else if !positional_only && argument.starts_with('-') {
             return Err(unknown_flag(command, argument));
         } else if scene.is_none() {
-            scene = Some(PathBuf::from(argument));
+            scene = Some(parse_scene_path(argument, command)?);
         } else {
             return Err(ParseError::new(format!(
                 "error: unexpected argument '{argument}' for {command} command"
@@ -250,17 +262,19 @@ fn parse_render_like(
 
     let scene = scene
         .ok_or_else(|| ParseError::new(format!("error: {command} command requires <scene>")))?;
-    Ok(RenderLike { scene, at, output })
+    Ok(Some(RenderLike { scene, at, output }))
 }
 
-fn parse_inspect(args: &[String]) -> Result<InspectArgs, ParseError> {
+fn parse_inspect(args: &[String]) -> Result<Option<InspectArgs>, ParseError> {
     let mut scene: Option<PathBuf> = None;
     let mut json = false;
     let mut positional_only = false;
 
     for argument in args {
         let argument = argument.as_str();
-        if !positional_only && argument == "--" {
+        if !positional_only && (argument == "-h" || argument == "--help") {
+            return Ok(None);
+        } else if !positional_only && argument == "--" {
             positional_only = true;
         } else if !positional_only && argument == "--json" {
             if json {
@@ -270,7 +284,7 @@ fn parse_inspect(args: &[String]) -> Result<InspectArgs, ParseError> {
         } else if !positional_only && argument.starts_with('-') {
             return Err(unknown_flag("inspect", argument));
         } else if scene.is_none() {
-            scene = Some(PathBuf::from(argument));
+            scene = Some(parse_scene_path(argument, "inspect")?);
         } else {
             return Err(ParseError::new(format!(
                 "error: unexpected argument '{argument}' for inspect command"
@@ -278,10 +292,28 @@ fn parse_inspect(args: &[String]) -> Result<InspectArgs, ParseError> {
         }
     }
 
-    Ok(InspectArgs {
+    Ok(Some(InspectArgs {
         scene: scene.ok_or_else(|| ParseError::new("error: inspect command requires <scene>"))?,
         json,
-    })
+    }))
+}
+
+fn parse_scene_path(value: &str, command: &str) -> Result<PathBuf, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError::new(format!(
+            "error: {command} command requires a non-empty scene path"
+        )));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn parse_output_path(value: &str, command: &str) -> Result<PathBuf, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError::new(format!(
+            "error: {command} command requires a non-empty output file"
+        )));
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn parse_frame_index(value: &str) -> Result<u32, ParseError> {
