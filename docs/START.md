@@ -24,3 +24,5 @@ For a card explicitly assigned to the cloud PR path, finish and push via worker.
     gh workflow run flash-cloud.yml --ref main -f card=2-canvas -f issue=16 -f head=<full-sha>
 
 The App opens the PR only after checking main, scope, marker and issue. FLASH CI completion triggers review checks on App PRs only. A missing or old bot review, unresolved discussion, failed check, paused queue, stale base or unknown state leaves the PR open. Inspect the workflow summary and fix on the same branch. For a late review, re-dispatch on the same head. Never send keys to sessions or use a paid fallback.
+
+For owner-authenticated CLI workers the normal finish push on an existing flash branch signals the App automatically. Wait for FLASH submit and FLASH Worker cloud. Use owner dispatch only for recovery. Do not create duplicate PRs. The unprivileged signal carries no token or artifact. Only the trusted main workflow receives App credentials.

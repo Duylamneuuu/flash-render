@@ -92,12 +92,20 @@ def matches(pr, branch, head):
             and pr["head"]["repo"]["id"] == 1518313507 and pr["head"]["sha"] == head)
 
 
+def submitted(run):
+    return (run["event"] == "push" and run["actor"]["id"] == 241148414
+            and run["path"] == ".github/workflows/flash-submit.yml"
+            and run["head_repository"]["id"] == 1518313507
+            and run["conclusion"] == "success")
+
+
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     run = event.get("workflow_run")
     base = os.environ["GITHUB_SHA"]
+    signal = run and submitted(run)
     if run:
-        if (run["workflow_id"] != 474564731 or run["conclusion"] != "success"
+        if not signal and (run["workflow_id"] != 474564731 or run["conclusion"] != "success"
                 or run["event"] != "pull_request" or run["head_repository"]["id"] != 1518313507):
             return
         head, branch = run["head_sha"], run["head_branch"]
@@ -110,13 +118,22 @@ def main():
     require(branch == "flash/"+key and key in read_plan() and re.fullmatch("[0-9a-f]{40}", head),
             "Unknown card or head")
     prs = api(f"pulls?state=open&base=main&head=Duylamneuuu:{branch}")
-    if run and (len(prs) != 1 or not matches(prs[0], branch, head)):
+    if run and not signal and (len(prs) != 1 or not matches(prs[0], branch, head)):
         print("No matching FLASH Worker PR. No changes.")
         return
     title = scope(key, base, head)
     if not prs:
-        require(not run, "Owner dispatch required")
-        issue = int(args["issue"])
+        if signal:
+            commit = api(f"commits/{head}")
+            require(commit["commit"]["message"].strip() == "Record completion of "+key,
+                    "Unexpected finish commit")
+            ids = [i["number"] for i in api("issues?state=open&per_page=100")
+                   if i["title"] == title and i["user"]["id"] == 41898282 and "pull_request" not in i]
+            require(len(ids) == 1, "Ambiguous issue. Dispatch explicitly.")
+            issue = ids[0]
+        else:
+            require(not run, "Owner dispatch required")
+            issue = int(args["issue"])
         i = api(f"issues/{issue}")
         require(i["state"] == "open" and i["user"]["id"] == 41898282 and i["title"] == title
                 and "pull_request" not in i, "Official issue mismatch")
@@ -128,6 +145,9 @@ def main():
                       f"Require FLASH CI and clean Devin Review on the current commit.\n\nCloses #{issue}")
         require(matches(pr, branch, head), "PR head changed")
         print("Opened", pr["html_url"])
+        return
+    if signal:
+        print("PR exists. CI completion handles the review.")
         return
     require(len(prs) == 1 and matches(prs[0], branch, head), "Not our exact PR")
     n = prs[0]["number"]
