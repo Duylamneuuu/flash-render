@@ -225,6 +225,125 @@ impl Easing {
     }
 }
 
+/// A non-empty half-open frame range repeated by a group-local timeline.
+///
+/// The first iteration is `[start, end)`. Once local time reaches `end`, the
+/// range starts again at `start`; there is no separate terminal repeat count in
+/// this primitive because the enclosing scene timeline determines where the
+/// final, possibly partial, cycle stops.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RepeatRange {
+    start: u32,
+    end: u32,
+}
+
+impl RepeatRange {
+    /// Create a half-open repeat range. A zero-duration or inverted range is
+    /// rejected explicitly instead of causing a modulo-by-zero or ambiguous
+    /// sample.
+    pub fn new(start: u32, end: u32) -> Result<RepeatRange, String> {
+        if end <= start {
+            return Err(format!(
+                "repeat range end {end} must be greater than start {start}; zero-duration repeats are not supported"
+            ));
+        }
+        Ok(RepeatRange { start, end })
+    }
+
+    /// First frame in the repeated range.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// First frame after the repeated range.
+    pub fn end(&self) -> u32 {
+        self.end
+    }
+
+    /// Number of frames in one repeat cycle.
+    pub fn frame_count(&self) -> u32 {
+        self.end - self.start
+    }
+}
+
+/// A group-local time transform with a signed frame offset and optional repeat.
+///
+/// Positive `offset` delays the group: parent frames before the offset are
+/// inactive rather than clamped. Negative offsets shift the child forward in
+/// its local timeline. After offsetting, a repeat range maps local time into
+/// its half-open cycle using exact integer modulo arithmetic. The transform is
+/// stateless and stores no sampled frames.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GroupTimeTransform {
+    offset: i64,
+    repeat: Option<RepeatRange>,
+}
+
+impl GroupTimeTransform {
+    /// Create a transform. Every signed offset is accepted; only a resulting
+    /// local frame outside the `u32` frame representation is an evaluation
+    /// error.
+    pub fn new(offset: i64, repeat: Option<RepeatRange>) -> GroupTimeTransform {
+        GroupTimeTransform { offset, repeat }
+    }
+
+    /// Signed frame offset subtracted from parent time.
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// Optional repeated local frame range.
+    pub fn repeat(&self) -> Option<RepeatRange> {
+        self.repeat
+    }
+
+    /// Evaluate one parent frame as a group-local frame.
+    ///
+    /// Returns `None` while a positive delay keeps the group inactive. Returns
+    /// an error when a negative offset would produce a frame outside the `u32`
+    /// representation instead of wrapping silently.
+    pub fn local_frame(&self, parent_frame: u32) -> Result<Option<u32>, String> {
+        let shifted = i128::from(parent_frame) - i128::from(self.offset);
+        if shifted < 0 {
+            return Ok(None);
+        }
+        if shifted > i128::from(u32::MAX) {
+            return Err(format!(
+                "group local frame from parent frame {parent_frame} and offset {} outside u32",
+                self.offset
+            ));
+        }
+        let mut local = shifted as u32;
+        if let Some(repeat) = self.repeat {
+            if local >= repeat.start() {
+                local = repeat.start() + (local - repeat.start()) % repeat.frame_count();
+            }
+        }
+        Ok(Some(local))
+    }
+}
+
+/// Evaluate nested group-local transforms from outermost to innermost.
+///
+/// If any positive delay is inactive, the whole nested branch is inactive and
+/// later transforms are not evaluated. This composition is exact for nested
+/// delays: their inactive periods combine in the order supplied, and without
+/// repeats positive offsets sum. The input slice is borrowed only; no depth-sized
+/// allocation is made here.
+pub fn nested_group_local_frame(
+    transforms: &[GroupTimeTransform],
+    frame: u32,
+) -> Result<Option<u32>, String> {
+    let mut current = Some(frame);
+    for transform in transforms {
+        let Some(parent_frame) = current else {
+            return Ok(None);
+        };
+        current = transform.local_frame(parent_frame)?;
+    }
+    Ok(current)
+}
+
 fn scaled_interval(time: f64, steps: u32) -> u32 {
     let scale = f64::from(steps);
     let mut index = (time * scale).floor() as i64;
