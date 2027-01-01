@@ -4,6 +4,8 @@
 //! times are frame numbers, strictly increase, and linearly interpolate inside
 //! their span. Samples outside the keyed span clamp to the nearest endpoint.
 
+use crate::cache::{normalize_ranges, FrameRange};
+
 /// Maximum frame rate shared with the v1 scene contract.
 pub const MAX_FPS: u32 = 240;
 
@@ -342,6 +344,288 @@ pub fn nested_group_local_frame(
         current = transform.local_frame(parent_frame)?;
     }
     Ok(current)
+}
+
+/// Maximum number of parent frame spans returned by repeat mapping.
+///
+/// The cap bounds memory for very long parent timelines with very short repeat
+/// cycles. If exact output needs more spans, trailing output is merged into a
+/// conservative continuous span; no changed frame is left outside the result.
+pub const MAX_REPEAT_PARENT_SPANS: usize = 1024;
+
+fn validate_keys_in_timeline(keys: &[(u32, f64)], timeline_frames: u32) -> Result<(), String> {
+    if timeline_frames == 0 {
+        return Err("timeline frames must be greater than zero".to_string());
+    }
+    validate_keys(keys)?;
+    for (frame, _) in keys {
+        if *frame >= timeline_frames {
+            return Err(format!(
+                "keyframe frame {frame} outside 0..{timeline_frames}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Return a sorted copy of `keys` with one key moved to `new_frame`.
+///
+/// The key keeps its value and identity even when the move crosses other
+/// keyframes. `new_frame` must be inside the timeline and must not collide
+/// with another keyframe. Moving to the existing frame is a valid no-op.
+pub fn move_keyframe(
+    keys: &[(u32, f64)],
+    key_index: usize,
+    new_frame: u32,
+    timeline_frames: u32,
+) -> Result<Vec<(u32, f64)>, String> {
+    validate_keys_in_timeline(keys, timeline_frames)?;
+    if key_index >= keys.len() {
+        return Err(format!("key index {key_index} outside 0..{}", keys.len()));
+    }
+    if new_frame >= timeline_frames {
+        return Err(format!(
+            "new keyframe frame {new_frame} outside 0..{timeline_frames}"
+        ));
+    }
+    if keys
+        .iter()
+        .enumerate()
+        .any(|(index, (frame, _))| index != key_index && *frame == new_frame)
+    {
+        return Err(format!(
+            "new keyframe frame {new_frame} collides with another key"
+        ));
+    }
+
+    let mut moved = keys.to_vec();
+    let (_, value) = moved.remove(key_index);
+    let insert_at = moved
+        .iter()
+        .position(|(frame, _)| new_frame < *frame)
+        .unwrap_or(moved.len());
+    moved.insert(insert_at, (new_frame, value));
+    Ok(moved)
+}
+
+/// Compute conservative local-time spans affected by moving one keyframe.
+///
+/// The result is a superset of every frame whose linear sample can change.
+/// Frames at or before the nearest unchanged key to the left, and at or after
+/// the nearest unchanged key to the right, are excluded. If the move crosses
+/// other keys, those keys cannot act as stable boundaries, so the span widens
+/// to the surrounding unchanged keys. A single-key track is constant under
+/// clamping and therefore produces no dirty span.
+pub fn moved_keyframe_spans(
+    keys: &[(u32, f64)],
+    key_index: usize,
+    new_frame: u32,
+    timeline_frames: u32,
+) -> Result<Vec<FrameRange>, String> {
+    validate_keys_in_timeline(keys, timeline_frames)?;
+    move_keyframe(keys, key_index, new_frame, timeline_frames)?;
+
+    let old_frame = keys[key_index].0;
+    if old_frame == new_frame || keys.len() == 1 {
+        return Ok(Vec::new());
+    }
+
+    let first_position = old_frame.min(new_frame);
+    let last_position = old_frame.max(new_frame);
+    let crosses_fixed_key = keys.iter().enumerate().any(|(index, (frame, _))| {
+        index != key_index && first_position < *frame && *frame < last_position
+    });
+    let left_boundary = keys
+        .iter()
+        .enumerate()
+        .filter(|(index, (frame, _))| *index != key_index && *frame < first_position)
+        .map(|(_, (frame, _))| *frame)
+        .max();
+    let right_boundary = keys
+        .iter()
+        .enumerate()
+        .filter(|(index, (frame, _))| *index != key_index && *frame > last_position)
+        .map(|(_, (frame, _))| *frame)
+        .min();
+
+    let mut start = left_boundary.map_or(0, |frame| frame + 1);
+    let mut end = right_boundary.unwrap_or(timeline_frames);
+    if !crosses_fixed_key && left_boundary.is_none() {
+        // While both versions are before their first key, both clamp to the
+        // moved key's unchanged value. The first position itself is equal too.
+        start = first_position + 1;
+    }
+    if !crosses_fixed_key && right_boundary.is_none() {
+        // At and after the later position both versions clamp to, or sample,
+        // the moved key's unchanged value.
+        end = last_position;
+    }
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    Ok(vec![FrameRange::new(start, end)?])
+}
+
+fn clipped_parent_span(start: i128, end: i128, parent_frames: u32) -> Option<FrameRange> {
+    let start = start.max(0);
+    let end = end.min(i128::from(parent_frames));
+    if end <= start {
+        return None;
+    }
+    FrameRange::new(start as u32, end as u32).ok()
+}
+
+fn shifted_span_once(span: FrameRange, offset: i64, parent_frames: u32) -> Option<FrameRange> {
+    clipped_parent_span(
+        i128::from(span.start()) + i128::from(offset),
+        i128::from(span.end()) + i128::from(offset),
+        parent_frames,
+    )
+}
+
+fn intersect_bounds(span: FrameRange, start: u32, end: u32) -> Option<FrameRange> {
+    let start = span.start().max(start);
+    let end = span.end().min(end);
+    if end <= start {
+        return None;
+    }
+    FrameRange::new(start, end).ok()
+}
+
+fn append_ordered_span(spans: &mut Vec<FrameRange>, span: FrameRange) {
+    if let Some(last) = spans.last_mut() {
+        if span.start() <= last.end() {
+            if span.end() > last.end() {
+                *last =
+                    FrameRange::new(last.start(), span.end()).expect("merged span is non-empty");
+            }
+            return;
+        }
+    }
+    spans.push(span);
+}
+
+fn append_bounded_span(spans: &mut Vec<FrameRange>, span: FrameRange) {
+    if spans.len() < MAX_REPEAT_PARENT_SPANS {
+        append_ordered_span(spans, span);
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if span.end() > last.end() {
+            *last = FrameRange::new(last.start(), span.end()).expect("merged span is non-empty");
+        }
+    }
+}
+
+fn floor_div_positive(value: i128, divisor: i128) -> i128 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor)
+}
+
+fn append_repeat_cycles(
+    spans: &mut Vec<FrameRange>,
+    dirty: FrameRange,
+    repeat: RepeatRange,
+    offset: i64,
+    parent_frames: u32,
+) {
+    let cycle_len = i128::from(repeat.frame_count());
+    let dirty_start = i128::from(dirty.start());
+    let dirty_end = i128::from(dirty.end());
+    let shifted_start = -i128::from(offset);
+    let shifted_end = i128::from(parent_frames) - i128::from(offset);
+
+    let first_cycle = (floor_div_positive(shifted_start - dirty_end, cycle_len) + 1).max(0);
+    let last_cycle = floor_div_positive(shifted_end - dirty_start - 1, cycle_len);
+    if first_cycle > last_cycle {
+        return;
+    }
+
+    let total_cycles = last_cycle - first_cycle + 1;
+    let available = MAX_REPEAT_PARENT_SPANS.saturating_sub(spans.len()) as i128;
+    let exact_cycles = if total_cycles <= available {
+        total_cycles
+    } else {
+        available.saturating_sub(1).max(0)
+    };
+
+    for cycle in first_cycle..first_cycle + exact_cycles {
+        let start = dirty_start + cycle * cycle_len + i128::from(offset);
+        let end = dirty_end + cycle * cycle_len + i128::from(offset);
+        if let Some(span) = clipped_parent_span(start, end, parent_frames) {
+            append_bounded_span(spans, span);
+        }
+    }
+
+    let first_merged_cycle = first_cycle + exact_cycles;
+    if first_merged_cycle <= last_cycle {
+        let start = dirty_start + first_merged_cycle * cycle_len + i128::from(offset);
+        let end = dirty_end + last_cycle * cycle_len + i128::from(offset);
+        if let Some(span) = clipped_parent_span(start, end, parent_frames) {
+            append_bounded_span(spans, span);
+        }
+    }
+}
+
+/// Map dirty child-local frame spans through a group time transform.
+///
+/// Without a repeat this is the inverse of the signed offset. With a repeat,
+/// dirty time inside the repeated range is emitted once per intersecting
+/// cycle, including a final partial parent cycle. Dirty local time after the
+/// repeat end is unreachable because modulo wrapping never produces it. The
+/// result is ordered, merged where adjacent, bounded by
+/// `MAX_REPEAT_PARENT_SPANS`, and conservative when the cap requires merging.
+pub fn local_spans_to_parent(
+    local_spans: &[FrameRange],
+    transform: GroupTimeTransform,
+    parent_frames: u32,
+) -> Result<Vec<FrameRange>, String> {
+    if parent_frames == 0 {
+        return Err("parent frames must be greater than zero".to_string());
+    }
+    let normalized = normalize_ranges(local_spans.to_vec());
+    let mut parent_spans = Vec::new();
+    for span in normalized {
+        let Some(repeat) = transform.repeat() else {
+            if let Some(mapped) = shifted_span_once(span, transform.offset(), parent_frames) {
+                append_bounded_span(&mut parent_spans, mapped);
+            }
+            continue;
+        };
+
+        if let Some(before_repeat) = intersect_bounds(span, 0, repeat.start()) {
+            if let Some(mapped) =
+                shifted_span_once(before_repeat, transform.offset(), parent_frames)
+            {
+                append_bounded_span(&mut parent_spans, mapped);
+            }
+        }
+        if let Some(repeated) = intersect_bounds(span, repeat.start(), repeat.end()) {
+            append_repeat_cycles(
+                &mut parent_spans,
+                repeated,
+                repeat,
+                transform.offset(),
+                parent_frames,
+            );
+        }
+    }
+    Ok(normalize_ranges(parent_spans))
+}
+
+/// Compute parent-time dirty spans for a moved keyframe in a repeated or
+/// offset group-local timeline. `local_timeline_frames` bounds the keyframe
+/// track itself, while `parent_frames` bounds emitted parent-time spans.
+pub fn moved_keyframe_parent_spans(
+    keys: &[(u32, f64)],
+    key_index: usize,
+    new_frame: u32,
+    local_timeline_frames: u32,
+    transform: GroupTimeTransform,
+    parent_frames: u32,
+) -> Result<Vec<FrameRange>, String> {
+    let local = moved_keyframe_spans(keys, key_index, new_frame, local_timeline_frames)?;
+    local_spans_to_parent(&local, transform, parent_frames)
 }
 
 fn scaled_interval(time: f64, steps: u32) -> u32 {
