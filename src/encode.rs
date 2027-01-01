@@ -5,6 +5,14 @@
 //! never as a shell command string. Frames are accepted one at a time in
 //! presentation order, written with partial-write handling, and the managed
 //! child is reaped on finalization or dropped after a failure.
+//!
+//! MP4 export and playback verification are external-integration boundaries:
+//! they require `ffmpeg` and `ffprobe` executables on `PATH`, with runtime
+//! support for the `libx264` encoder, H.264 decoding and `yuv420p` pixel
+//! conversion. Those programs are not vendored or version-pinned by this crate.
+//! [`probe_encoder_capabilities`] reports the actual runtime FFmpeg build;
+//! [`verify_playable_video`] validates container dimensions, duration and
+//! decoded frame count with ffprobe after encoding.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -998,12 +1006,93 @@ fn validate_output_root(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Probe the decoded video frame count of a finished media file with ffprobe.
+/// Maximum absolute duration difference accepted when validating a playable
+/// MP4. One millisecond absorbs container timebase and ffprobe decimal-output
+/// rounding without masking a missing or duplicated frame at supported rates.
+pub const PLAYABLE_DURATION_TOLERANCE_SECONDS: f64 = 0.001;
+
+/// Playback metadata decoded from the first video stream of a finished media
+/// file.
+///
+/// `frames` is ffprobe's `nb_read_frames` gathered with `-count_frames`, so it
+/// is evidence that the stream was actually decoded rather than only a header
+/// or edit-list value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoMetadata {
+    width: u32,
+    height: u32,
+    duration_seconds: f64,
+    frames: u32,
+}
+
+impl VideoMetadata {
+    /// Video width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Video height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Stream duration in seconds as reported by ffprobe.
+    pub fn duration_seconds(&self) -> f64 {
+        self.duration_seconds
+    }
+
+    /// Number of frames decoded by ffprobe.
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+}
+
+fn parse_video_metadata_csv(stdout: &str) -> Result<VideoMetadata, String> {
+    let line = stdout.trim();
+    let fields: Vec<&str> = line.split(',').collect();
+    if fields.len() != 4 {
+        return Err(format!(
+            "ffprobe video metadata was malformed: expected 4 csv fields, got {} in {line:?}",
+            fields.len()
+        ));
+    }
+    let width = fields[0]
+        .parse::<u32>()
+        .map_err(|error| format!("ffprobe video width was not an integer: {error}"))?;
+    let height = fields[1]
+        .parse::<u32>()
+        .map_err(|error| format!("ffprobe video height was not an integer: {error}"))?;
+    let duration_seconds = fields[2]
+        .parse::<f64>()
+        .map_err(|error| format!("ffprobe video duration was not numeric: {error}"))?;
+    if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+        return Err(format!(
+            "ffprobe video duration {duration_seconds} must be finite and positive"
+        ));
+    }
+    let frames = fields[3]
+        .parse::<u32>()
+        .map_err(|error| format!("ffprobe frame count was not an integer: {error}"))?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "ffprobe video dimensions {width}x{height} must be nonzero"
+        ));
+    }
+    Ok(VideoMetadata {
+        width,
+        height,
+        duration_seconds,
+        frames,
+    })
+}
+
+/// Probe width, height, duration and decoded frame count for the first video
+/// stream of a finished media file with ffprobe.
 ///
 /// The input path must satisfy the same explicit-path rules as encoder output.
 /// ffprobe is invoked as an argv vector with no shell. Both spawn failure and
 /// a non-zero ffprobe status are propagated with stderr when available.
-pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
+pub fn probe_video_metadata(path: &Path) -> Result<VideoMetadata, String> {
     validate_output_path(path, "probe input")?;
     let output = Command::new("ffprobe")
         .args([
@@ -1013,7 +1102,7 @@ pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
             OsStr::new("v:0"),
             OsStr::new("-count_frames"),
             OsStr::new("-show_entries"),
-            OsStr::new("stream=nb_read_frames"),
+            OsStr::new("stream=width,height,duration,nb_read_frames"),
             OsStr::new("-of"),
             OsStr::new("csv=p=0"),
             path.as_os_str(),
@@ -1026,10 +1115,58 @@ pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
         return Err(format!("ffprobe exited with {}: {stderr}", output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .trim()
-        .parse::<u32>()
-        .map_err(|error| format!("ffprobe frame count was not an integer: {error}"))
+    parse_video_metadata_csv(&stdout)
+}
+
+/// Probe the decoded video frame count of a finished media file with ffprobe.
+///
+/// This compatibility helper is equivalent to
+/// `probe_video_metadata(path)?.frames()`.
+pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
+    Ok(probe_video_metadata(path)?.frames())
+}
+
+/// Verify that a finished MP4 has the expected dimensions, decoded frame count
+/// and streaming duration.
+///
+/// Duration is compared with `expected_frames / fps` within
+/// [`PLAYABLE_DURATION_TOLERANCE_SECONDS`]. The check does not inspect codec
+/// branding or player compatibility beyond ffprobe successfully decoding every
+/// counted frame; runtime FFmpeg/H.264 support remains an external dependency.
+pub fn verify_playable_video(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    expected_frames: u32,
+) -> Result<VideoMetadata, String> {
+    validate_yuv420p_dimensions(width, height)?;
+    validate_fps(fps)?;
+    if expected_frames == 0 {
+        return Err("expected_frames must be greater than zero".to_string());
+    }
+    let metadata = probe_video_metadata(path)?;
+    if metadata.width != width || metadata.height != height {
+        return Err(format!(
+            "video dimensions {}x{} do not match expected {width}x{height}",
+            metadata.width, metadata.height
+        ));
+    }
+    if metadata.frames != expected_frames {
+        return Err(format!(
+            "decoded frame count {} does not match expected {expected_frames}",
+            metadata.frames
+        ));
+    }
+    let expected_duration = f64::from(expected_frames) / f64::from(fps);
+    let difference = (metadata.duration_seconds - expected_duration).abs();
+    if difference > PLAYABLE_DURATION_TOLERANCE_SECONDS {
+        return Err(format!(
+            "video duration {} seconds differs from expected {expected_duration} seconds by {difference}, exceeding tolerance {PLAYABLE_DURATION_TOLERANCE_SECONDS}",
+            metadata.duration_seconds
+        ));
+    }
+    Ok(metadata)
 }
 
 /// Validate raw RGBA frame dimensions before allocation or export.
