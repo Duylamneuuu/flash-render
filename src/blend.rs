@@ -14,6 +14,20 @@
 //! straight sRGB code space. Isolated group opacity is represented by applying
 //! opacity once when the already-composited group is blended into its parent.
 
+#[inline]
+fn over_opaque_destination_channel(src_color: u8, dst_color: u8, src_alpha: u8) -> u8 {
+    let numerator = u32::from(src_color) * u32::from(src_alpha)
+        + u32::from(dst_color) * u32::from(255 - src_alpha);
+    ((numerator + 127) / 255) as u8
+}
+
+#[inline]
+fn multiply_opaque_destination_channel(src_color: u8, dst_color: u8, src_alpha: u8) -> u8 {
+    let numerator = u32::from(src_alpha) * u32::from(src_color) * u32::from(dst_color)
+        + u32::from(255 - src_alpha) * u32::from(dst_color) * 255;
+    ((numerator + 32_512) / 65_025) as u8
+}
+
 /// Compose `src` over `dst` as straight RGBA8 pixels.
 ///
 /// Both inputs and the result are `[r, g, b, a]` byte arrays. Arithmetic is
@@ -32,6 +46,14 @@ pub fn over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         return [0, 0, 0, 0];
     }
     let alpha = ((alpha_numerator + 127) / 255) as u8;
+    if dst_alpha == 255 {
+        return [
+            over_opaque_destination_channel(src[0], dst[0], src[3]),
+            over_opaque_destination_channel(src[1], dst[1], src[3]),
+            over_opaque_destination_channel(src[2], dst[2], src[3]),
+            255,
+        ];
+    }
 
     // For each color channel, the exact straight-alpha source-over numerator
     // is cs*sa*255 + cd*da*(255-sa), and alpha_numerator is its denominator.
@@ -70,6 +92,14 @@ pub fn multiply(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         return [0, 0, 0, 0];
     }
     let alpha = ((alpha_numerator + 127) / 255) as u8;
+    if dst_alpha == 255 {
+        return [
+            multiply_opaque_destination_channel(src[0], dst[0], src[3]),
+            multiply_opaque_destination_channel(src[1], dst[1], src[3]),
+            multiply_opaque_destination_channel(src[2], dst[2], src[3]),
+            255,
+        ];
+    }
 
     // With normalized straight colors, the premultiplied blended color is
     // as*ab*(cs*cb) + as*(1-ab)*cs + ab*(1-as)*cb. In units of 1/255^4
@@ -170,22 +200,24 @@ pub fn composite_row_mode_clipped(
         return Ok(0);
     }
 
-    for x in first..end {
-        let source_x = usize::try_from(x - destination_x)
-            .map_err(|_| "source clip calculation overflowed".to_string())?;
-        let source_index = source_x * 4;
-        let destination_index = usize::try_from(x)
-            .map_err(|_| "destination clip calculation overflowed".to_string())?
-            * 4;
-        let mut src = [0; 4];
-        src.copy_from_slice(&source[source_index..source_index + 4]);
-        src[3] = scale_opacity(src[3], opacity);
-        let mut dst = [0; 4];
-        dst.copy_from_slice(&destination[destination_index..destination_index + 4]);
-        let out = blend(mode, src, dst);
-        destination[destination_index..destination_index + 4].copy_from_slice(&out);
-    }
-    Ok((end - first) as usize)
+    let first = usize::try_from(first)
+        .map_err(|_| "destination clip calculation overflowed".to_string())?;
+    let end =
+        usize::try_from(end).map_err(|_| "destination clip calculation overflowed".to_string())?;
+    let source_first = usize::try_from(first as i64 - destination_x)
+        .map_err(|_| "source clip calculation overflowed".to_string())?;
+    let pixels = end - first;
+    let destination_start = first * 4;
+    let destination_end = end * 4;
+    let source_start = source_first * 4;
+    let source_end = source_start + pixels * 4;
+    composite_tile_row(
+        &mut destination[destination_start..destination_end],
+        &source[source_start..source_end],
+        opacity,
+        mode,
+    )?;
+    Ok(pixels)
 }
 
 fn exact_len(width: u32, height: u32, field: &str) -> Result<usize, String> {
@@ -298,6 +330,21 @@ pub fn composite_tile_row(
         }
         if dst[3] == 0 {
             dst.copy_from_slice(&src);
+            continue;
+        }
+        if dst[3] == 255 {
+            match mode {
+                BlendMode::SourceOver => {
+                    dst[0] = over_opaque_destination_channel(src[0], dst[0], src[3]);
+                    dst[1] = over_opaque_destination_channel(src[1], dst[1], src[3]);
+                    dst[2] = over_opaque_destination_channel(src[2], dst[2], src[3]);
+                }
+                BlendMode::Multiply => {
+                    dst[0] = multiply_opaque_destination_channel(src[0], dst[0], src[3]);
+                    dst[1] = multiply_opaque_destination_channel(src[1], dst[1], src[3]);
+                    dst[2] = multiply_opaque_destination_channel(src[2], dst[2], src[3]);
+                }
+            }
             continue;
         }
 
