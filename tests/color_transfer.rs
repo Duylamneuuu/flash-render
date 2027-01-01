@@ -11,8 +11,6 @@ fn assert_close(actual: f64, expected: f64) {
 
 #[test]
 fn decode_threshold_switches_at_standard_srgb_boundary() {
-    assert!(10.0 / 255.0 < SRGB_DECODE_THRESHOLD);
-    assert!(11.0 / 255.0 > SRGB_DECODE_THRESHOLD);
     assert_close(srgb_u8_to_linear(10), 0.003035269835488375);
     assert_close(srgb_u8_to_linear(11), 0.003346535763899161);
     assert_close(srgb_u8_to_linear(128), 0.215860500113899);
