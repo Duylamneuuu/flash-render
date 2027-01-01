@@ -7,6 +7,7 @@
 //! child is reaped on finalization or dropped after a failure.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -244,6 +245,253 @@ impl Drop for FFmpegEncoder {
     fn drop(&mut self) {
         self.abort();
     }
+}
+
+/// Validated streaming export of transparent RGBA8 frames as a PNG sequence.
+///
+/// Frames are staged in a hidden directory inside an explicit existing output
+/// root and are visible only after [`PngSequenceExport::finish`] publishes the
+/// complete sequence directory. Files inside that directory are named
+/// `frame-000000.png`, `frame-000001.png`, and so on in presentation order. The
+/// exporter keeps no queued frame bytes in memory. If a write fails, the frame
+/// count does not advance; dropping or finishing with an error removes only
+/// sequence files owned by this exporter and leaves no final directory that
+/// could be mistaken for a successful export.
+#[derive(Debug)]
+pub struct PngSequenceExport {
+    width: u32,
+    height: u32,
+    output_root: PathBuf,
+    sequence_name: String,
+    staging_root: Option<PathBuf>,
+    frames_written: u64,
+}
+
+impl PngSequenceExport {
+    /// Validate dimensions, an explicit existing output-root directory, and a
+    /// final sequence directory name.
+    ///
+    /// PNG preserves alpha and does not require the even dimensions imposed by
+    /// `yuv420p`; the shared nonzero, axis and pixel-count bounds still apply.
+    /// The root must already be a directory so a typo cannot create output in
+    /// an unintended location. `sequence_name` must be one relative file name,
+    /// not a nested or escaping path.
+    pub fn new(
+        width: u32,
+        height: u32,
+        output_root: impl Into<PathBuf>,
+        sequence_name: impl Into<String>,
+    ) -> Result<PngSequenceExport, String> {
+        validate_frame_dimensions(width, height)?;
+        let output_root = output_root.into();
+        validate_output_root(&output_root)?;
+        let sequence_name = sequence_name.into();
+        validate_sequence_name(&sequence_name)?;
+        let staging_root = output_root.join(format!(".{sequence_name}.tmp-{}", std::process::id()));
+        fs::create_dir(&staging_root).map_err(|error| {
+            format!(
+                "failed to create png staging directory {}: {error}",
+                staging_root.display()
+            )
+        })?;
+        Ok(PngSequenceExport {
+            width,
+            height,
+            output_root,
+            sequence_name,
+            staging_root: Some(staging_root),
+            frames_written: 0,
+        })
+    }
+
+    /// Frame width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Explicit directory containing the final sequence directory.
+    pub fn output_root(&self) -> &Path {
+        &self.output_root
+    }
+
+    /// Final sequence directory published by [`PngSequenceExport::finish`].
+    pub fn sequence_path(&self) -> PathBuf {
+        self.output_root.join(&self.sequence_name)
+    }
+
+    /// Number of complete frames encoded in the unpublished staging directory.
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    /// Final path for a sequence index after publication. This does not touch
+    /// the file system.
+    pub fn frame_path(&self, index: u64) -> PathBuf {
+        self.sequence_path().join(format!("frame-{index:06}.png"))
+    }
+
+    /// Encode one tightly packed RGBA8 frame into the hidden staging directory.
+    ///
+    /// `frame` must be exactly `width * height * 4` bytes. Wrong-sized input is
+    /// rejected before the file system is touched. A failed encode removes the
+    /// partial frame file when this exporter created it and does not advance
+    /// the frame count, so the same frame can be retried after a transient I/O
+    /// failure.
+    pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        let expected = self.width as usize * self.height as usize * BYTES_PER_PIXEL;
+        if frame.len() != expected {
+            return Err(format!(
+                "png frame byte length {} does not match expected {expected}",
+                frame.len()
+            ));
+        }
+        let index = self.frames_written;
+        let staging_root = self
+            .staging_root
+            .as_ref()
+            .ok_or_else(|| "png sequence export is already finished".to_string())?;
+        let staged_path = staging_root.join(format!("frame-{index:06}.png"));
+        write_png_file(self.width, self.height, frame, &staged_path)?;
+        self.frames_written += 1;
+        Ok(())
+    }
+
+    /// Publish the complete sequence directory and return its path.
+    ///
+    /// At least one frame is required. Publication uses one directory rename
+    /// after every frame has encoded successfully. An existing final path is
+    /// rejected rather than overwritten. If this method returns an error, the
+    /// consumed exporter's drop cleanup removes owned staged frame files and
+    /// no final success directory is produced.
+    pub fn finish(mut self) -> Result<PathBuf, String> {
+        if self.frames_written == 0 {
+            return Err("png sequence export requires at least one frame".to_string());
+        }
+        let final_path = self.sequence_path();
+        if final_path.exists() {
+            return Err(format!(
+                "png sequence output {} already exists; refusing to overwrite",
+                final_path.display()
+            ));
+        }
+        let staging_root = self
+            .staging_root
+            .as_ref()
+            .ok_or_else(|| "png sequence export is already finished".to_string())?;
+        fs::rename(staging_root, &final_path).map_err(|error| {
+            format!(
+                "failed to publish png sequence {}: {error}",
+                final_path.display()
+            )
+        })?;
+        self.staging_root = None;
+        Ok(final_path)
+    }
+}
+
+impl Drop for PngSequenceExport {
+    fn drop(&mut self) {
+        if let Some(staging_root) = self.staging_root.take() {
+            cleanup_png_staging(&staging_root);
+        }
+    }
+}
+
+fn write_png_file(width: u32, height: u32, frame: &[u8], path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("failed to create png {}: {error}", path.display()))?;
+    let result = write_png_encoded(width, height, frame, file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn write_png_encoded(width: u32, height: u32, frame: &[u8], file: fs::File) -> Result<(), String> {
+    let sync_file = file
+        .try_clone()
+        .map_err(|error| format!("failed to clone png handle: {error}"))?;
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| format!("failed to write png header: {error}"))?;
+    writer
+        .write_image_data(frame)
+        .map_err(|error| format!("failed to write png image data: {error}"))?;
+    writer
+        .finish()
+        .map_err(|error| format!("failed to finish png: {error}"))?;
+    sync_file
+        .sync_all()
+        .map_err(|error| format!("failed to synchronize png: {error}"))
+}
+
+fn cleanup_png_staging(staging_root: &Path) {
+    if let Ok(entries) = fs::read_dir(staging_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let owned_png = name.starts_with("frame-") && name.ends_with(".png");
+            let owned_file = entry
+                .file_type()
+                .map(|kind| kind.is_file() || kind.is_symlink())
+                .unwrap_or(false);
+            if owned_png && owned_file {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(staging_root);
+}
+
+fn validate_sequence_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("png sequence name must be non-empty".to_string());
+    }
+    if name.contains(' ') {
+        return Err("png sequence name must not contain NUL bytes".to_string());
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err("png sequence name must be one non-escaping file name".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("png sequence name must not begin with '-'".to_string());
+    }
+    Ok(())
+}
+
+fn validate_output_root(path: &Path) -> Result<(), String> {
+    let value = path.as_os_str();
+    if value.is_empty() {
+        return Err("png output root path must be non-empty".to_string());
+    }
+    if value.as_encoded_bytes().contains(&0) {
+        return Err("png output root path must not contain NUL bytes".to_string());
+    }
+    if value.as_encoded_bytes().first() == Some(&b'-') {
+        return Err(
+            "png output root path must not begin with '-'; use ./ to make it explicit".to_string(),
+        );
+    }
+    if !path.is_dir() {
+        return Err(format!(
+            "png output root {} must be an existing directory",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Probe the decoded video frame count of a finished media file with ffprobe.
