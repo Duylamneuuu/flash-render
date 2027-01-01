@@ -27,10 +27,7 @@ fn half_alpha_matches_reference_values() {
 
 #[test]
 fn rounds_nearest_integer_at_alpha_boundaries() {
-    assert_eq!(
-        over([255, 0, 0, 128], [0, 0, 255, 255]),
-        [128, 0, 127, 255]
-    );
+    assert_eq!(over([255, 0, 0, 128], [0, 0, 255, 255]), [128, 0, 127, 255]);
     assert_eq!(
         over([10, 20, 30, 1], [200, 210, 220, 254]),
         [199, 209, 219, 254]
