@@ -22,7 +22,7 @@ fn frame_ranges_are_half_open_and_intersect() {
     assert!(r.contains(10));
     assert!(r.contains(19));
     assert!(!r.contains(20));
-    assert_eq!(r.len(), 10);
+    assert_eq!(r.frame_count(), 10);
     assert_eq!(
         tuple_ranges(&[r.intersection(&range(15, 25)).unwrap()]),
         vec![(15, 20)]

@@ -35,7 +35,7 @@ impl FrameRange {
     }
 
     /// Number of frames in the range.
-    pub fn len(&self) -> u32 {
+    pub fn frame_count(&self) -> u32 {
         self.end - self.start
     }
 
