@@ -254,8 +254,9 @@ impl Drop for FFmpegEncoder {
 /// complete sequence directory. Files inside that directory are named
 /// `frame-000000.png`, `frame-000001.png`, and so on in presentation order. The
 /// exporter keeps no queued frame bytes in memory. If a write fails, the frame
-/// count does not advance; dropping or finishing with an error removes only
-/// sequence files owned by this exporter and leaves no final directory that
+/// count does not advance and the exporter is poisoned until that same frame is
+/// retried successfully. Dropping or finishing with an error removes only frame
+/// files this exporter successfully created and leaves no final directory that
 /// could be mistaken for a successful export.
 #[derive(Debug)]
 pub struct PngSequenceExport {
@@ -265,6 +266,7 @@ pub struct PngSequenceExport {
     sequence_name: String,
     staging_root: Option<PathBuf>,
     frames_written: u64,
+    unresolved_write_failure: bool,
 }
 
 impl PngSequenceExport {
@@ -301,6 +303,7 @@ impl PngSequenceExport {
             sequence_name,
             staging_root: Some(staging_root),
             frames_written: 0,
+            unresolved_write_failure: false,
         })
     }
 
@@ -338,10 +341,11 @@ impl PngSequenceExport {
     /// Encode one tightly packed RGBA8 frame into the hidden staging directory.
     ///
     /// `frame` must be exactly `width * height * 4` bytes. Wrong-sized input is
-    /// rejected before the file system is touched. A failed encode removes the
-    /// partial frame file when this exporter created it and does not advance
-    /// the frame count, so the same frame can be retried after a transient I/O
-    /// failure.
+    /// rejected before the file system is touched and does not poison the
+    /// exporter. A failed encode removes the partial frame file when this
+    /// exporter created it and does not advance the frame count. The same frame
+    /// must be retried successfully before [`PngSequenceExport::finish`] can
+    /// publish the sequence.
     pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), String> {
         let expected = self.width as usize * self.height as usize * BYTES_PER_PIXEL;
         if frame.len() != expected {
@@ -356,9 +360,17 @@ impl PngSequenceExport {
             .as_ref()
             .ok_or_else(|| "png sequence export is already finished".to_string())?;
         let staged_path = staging_root.join(format!("frame-{index:06}.png"));
-        write_png_file(self.width, self.height, frame, &staged_path)?;
-        self.frames_written += 1;
-        Ok(())
+        match write_png_file(self.width, self.height, frame, &staged_path) {
+            Ok(()) => {
+                self.frames_written += 1;
+                self.unresolved_write_failure = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.unresolved_write_failure = true;
+                Err(error)
+            }
+        }
     }
 
     /// Publish the complete sequence directory and return its path.
@@ -369,6 +381,12 @@ impl PngSequenceExport {
     /// consumed exporter's drop cleanup removes owned staged frame files and
     /// no final success directory is produced.
     pub fn finish(mut self) -> Result<PathBuf, String> {
+        if self.unresolved_write_failure {
+            return Err(
+                "png sequence export has an unresolved write failure; retry the failed frame"
+                    .to_string(),
+            );
+        }
         if self.frames_written == 0 {
             return Err("png sequence export requires at least one frame".to_string());
         }
@@ -397,7 +415,7 @@ impl PngSequenceExport {
 impl Drop for PngSequenceExport {
     fn drop(&mut self) {
         if let Some(staging_root) = self.staging_root.take() {
-            cleanup_png_staging(&staging_root);
+            cleanup_png_staging(&staging_root, self.frames_written);
         }
     }
 }
@@ -436,21 +454,15 @@ fn write_png_encoded(width: u32, height: u32, frame: &[u8], file: fs::File) -> R
         .map_err(|error| format!("failed to synchronize png: {error}"))
 }
 
-fn cleanup_png_staging(staging_root: &Path) {
-    if let Ok(entries) = fs::read_dir(staging_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let owned_png = name.starts_with("frame-") && name.ends_with(".png");
-            let owned_file = entry
-                .file_type()
-                .map(|kind| kind.is_file() || kind.is_symlink())
-                .unwrap_or(false);
-            if owned_png && owned_file {
-                let _ = fs::remove_file(entry.path());
-            }
+fn cleanup_png_staging(staging_root: &Path, frames_written: u64) {
+    for index in 0..frames_written {
+        let path = staging_root.join(format!("frame-{index:06}.png"));
+        let owned_file = path
+            .symlink_metadata()
+            .map(|metadata| metadata.file_type().is_file() || metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if owned_file {
+            let _ = fs::remove_file(path);
         }
     }
     let _ = fs::remove_dir(staging_root);
@@ -460,7 +472,7 @@ fn validate_sequence_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("png sequence name must be non-empty".to_string());
     }
-    if name.contains(' ') {
+    if name.contains('\0') {
         return Err("png sequence name must not contain NUL bytes".to_string());
     }
     if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
