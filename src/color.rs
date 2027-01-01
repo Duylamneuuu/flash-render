@@ -201,3 +201,101 @@ pub fn sample_ramp(stops: &[(f64, [u8; 4])], position: f64) -> Result<[u8; 4], S
     out[3] = (start_alpha + (end_alpha - start_alpha) * amount).round() as u8;
     Ok(out)
 }
+
+/// Maximum number of intervals in a bounded ramp lookup table.
+///
+/// A table has `resolution + 1` four-byte entries, so this bound keeps one
+/// table below 256 KiB plus ordinary vector overhead.
+pub const MAX_RAMP_TABLE_RESOLUTION: usize = 65_536;
+
+/// Bounded nearest-neighbor lookup table for repeated ramp sampling.
+///
+/// The table precomputes [`sample_ramp`] at uniformly spaced normalized
+/// positions. Sampling clamps finite positions outside `0.0..=1.0` and selects
+/// the nearest table entry; halfway positions select the upper entry. This is
+/// deterministic and fast, but it is an approximation of scalar ramp sampling
+/// between entries. Callers that need exact scalar values must use
+/// [`sample_ramp`] directly. Endpoint entries reproduce the scalar endpoint
+/// result exactly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RampTable {
+    resolution: usize,
+    entries: Vec<[u8; 4]>,
+}
+
+impl RampTable {
+    /// Build a table with `resolution` uniform intervals. Construction
+    /// validates the ramp through [`sample_ramp`] and returns allocation
+    /// failures as errors without aborting.
+    pub fn new(stops: &[(f64, [u8; 4])], resolution: usize) -> Result<Self, String> {
+        if resolution == 0 {
+            return Err("ramp table resolution must be greater than zero".to_string());
+        }
+        if resolution > MAX_RAMP_TABLE_RESOLUTION {
+            return Err(format!(
+                "ramp table resolution {resolution} exceeds maximum {MAX_RAMP_TABLE_RESOLUTION}"
+            ));
+        }
+
+        let len = resolution
+            .checked_add(1)
+            .ok_or_else(|| "ramp table entry count overflowed usize".to_string())?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(len)
+            .map_err(|err| format!("ramp table allocation failed for {len} entries: {err}"))?;
+        for index in 0..len {
+            let position = index as f64 / resolution as f64;
+            entries.push(sample_ramp(stops, position)?);
+        }
+        Ok(RampTable {
+            resolution,
+            entries,
+        })
+    }
+
+    /// Number of uniform intervals in this table.
+    pub fn resolution(&self) -> usize {
+        self.resolution
+    }
+
+    /// Precomputed entries at positions `index / resolution`.
+    pub fn entries(&self) -> &[[u8; 4]] {
+        &self.entries
+    }
+
+    /// Bytes occupied by the table entries, excluding vector overhead.
+    pub fn table_bytes(&self) -> usize {
+        self.entries.len() * 4
+    }
+
+    /// Sample the nearest precomputed entry. Non-finite positions are errors;
+    /// finite positions outside `0.0..=1.0` clamp to the corresponding end.
+    pub fn sample(&self, position: f64) -> Result<[u8; 4], String> {
+        if !position.is_finite() {
+            return Err("ramp table sample position must be finite".to_string());
+        }
+        let position = position.clamp(0.0, 1.0);
+        let index = nearest_table_index(position, self.resolution);
+        Ok(self.entries[index])
+    }
+}
+
+fn nearest_table_index(position: f64, resolution: usize) -> usize {
+    let scale = resolution as f64;
+    let mut index = (position * scale + 0.5).floor() as i64;
+    for _ in 0..4 {
+        let lower = (index as f64 - 0.5) / scale;
+        let upper = (index as f64 + 0.5) / scale;
+        if index > 0 && position < lower {
+            index -= 1;
+            continue;
+        }
+        if index < resolution as i64 && position >= upper {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    index.clamp(0, resolution as i64) as usize
+}
