@@ -10,6 +10,10 @@ use crate::cache::{normalize_ranges, FrameRange};
 pub const MAX_FPS: u32 = 240;
 
 /// A bounded zero-based frame clock.
+///
+/// The clock stores only the rate and exact frame count. Timestamp queries are
+/// computed on demand in constant memory, so long movies can be streamed frame
+/// by frame without storing their timestamps or frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameClock {
     fps: u32,
