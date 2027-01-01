@@ -105,6 +105,67 @@ pub fn subtract_ranges(candidate: FrameRange, invalid: &[FrameRange]) -> Vec<Fra
     reusable
 }
 
+fn validate_keyframe_track(keys: &[(u32, f64)], timeline_frames: u32) -> Result<(), String> {
+    if timeline_frames == 0 {
+        return Err("timeline frames must be greater than zero".to_string());
+    }
+    if keys.is_empty() {
+        return Err("keyframe track must be non-empty".to_string());
+    }
+    let mut previous_frame = None;
+    for (key_frame, value) in keys {
+        if *key_frame >= timeline_frames {
+            return Err(format!(
+                "keyframe frame {key_frame} outside 0..{timeline_frames}"
+            ));
+        }
+        if !value.is_finite() {
+            return Err(format!(
+                "keyframe value at frame {key_frame} must be finite"
+            ));
+        }
+        if let Some(previous) = previous_frame {
+            if *key_frame <= previous {
+                return Err(format!(
+                    "keyframe frame {key_frame} must be greater than {previous}"
+                ));
+            }
+        }
+        previous_frame = Some(*key_frame);
+    }
+    Ok(())
+}
+
+/// Compute the dirty half-open frame span for changing the value at one
+/// existing keyframe while all key times remain unchanged.
+///
+/// Linear keyframe sampling depends on at most the intervals on either side of
+/// the edited key. The span therefore starts after the previous key and ends
+/// at the next key, excluding both unchanged neighboring endpoints. For the
+/// first or last key, clamped tails make the span extend to the timeline edge.
+pub fn keyframe_value_edit_span(
+    keys: &[(u32, f64)],
+    edited_frame: u32,
+    timeline_frames: u32,
+) -> Result<FrameRange, String> {
+    validate_keyframe_track(keys, timeline_frames)?;
+    let Some(index) = keys
+        .iter()
+        .position(|(key_frame, _)| *key_frame == edited_frame)
+    else {
+        return Err(format!(
+            "edited keyframe frame {edited_frame} is not present in the track"
+        ));
+    };
+    let start = if index == 0 { 0 } else { keys[index - 1].0 + 1 };
+    let end = if index + 1 == keys.len() {
+        timeline_frames
+    } else {
+        keys[index + 1].0
+    };
+    FrameRange::new(start, end)
+}
+
 /// One ordered node's dependency fingerprint over a half-open frame span.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeDependency {
@@ -139,6 +200,22 @@ impl NodeDependency {
     /// Half-open frames over which this node can affect output.
     pub fn frames(&self) -> FrameRange {
         self.frames
+    }
+
+    /// Clip a precise keyframe-value edit span to the frames this node can
+    /// affect. The caller supplies the unchanged keyframe time layout and the
+    /// total timeline length. Returns `None` when the edit is outside the
+    /// node's active span.
+    pub fn keyframe_value_dirty_span(
+        &self,
+        keys: &[(u32, f64)],
+        edited_frame: u32,
+        timeline_frames: u32,
+    ) -> Result<Option<FrameRange>, String> {
+        Ok(
+            keyframe_value_edit_span(keys, edited_frame, timeline_frames)?
+                .intersection(&self.frames),
+        )
     }
 }
 
