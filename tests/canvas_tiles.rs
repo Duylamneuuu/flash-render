@@ -28,7 +28,8 @@ fn repeated_borrow_and_release_reuses_odd_edge_tiles_and_tracks_peak() {
 
     let corner = pool.borrow(1, 3).unwrap();
     assert_eq!(pool.dimensions(corner).unwrap(), (1, 3));
-    assert_eq!(pool.bytes(corner).unwrap(), &[0; 1 * 3 * BYTES_PER_PIXEL]);
+    assert_eq!(pool.bytes(corner).unwrap().len(), bytes(1, 3));
+    assert!(pool.bytes(corner).unwrap().iter().all(|byte| *byte == 0));
     assert_eq!(pool.allocated_bytes(), 3 * tile_capacity);
     assert_eq!(pool.peak_live_bytes(), peak);
 
