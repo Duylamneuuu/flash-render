@@ -1,18 +1,29 @@
 name: FLASH Worker cloud
 on:
   workflow_dispatch:
+    inputs:
+      card:
+        description: Finished card ID
+        required: true
+      head:
+        description: Approved branch SHA
+        required: true
+      issue:
+        description: Official issue number
+        required: true
   workflow_run:
     workflows: ["FLASH CI"]
     types: [completed]
     branches: ["flash/**"]
 
-permissions: {}
+permissions:
+  contents: read
 concurrency:
-  group: flash-cloud-${{ github.event.workflow_run.head_branch || github.run_id }}
+  group: flash-cloud-${{ github.event.workflow_run.head_branch || inputs.card }}
   cancel-in-progress: false
 
 jobs:
-  inspect:
+  manage:
     if: >-
       github.repository == 'Duylamneuuu/flash-render' &&
       github.event.repository.visibility == 'public' &&
@@ -21,11 +32,19 @@ jobs:
        (github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 7
     environment: flash-worker
     steps:
       # Never check out or execute a PR, its artifacts, caches, or user-supplied scripts.
-      - name: Issue read-only installation token
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            plan
+            .flash
+      - name: Issue managed installation token
         id: app
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -35,39 +54,19 @@ jobs:
           repositories: flash-render
           permission-actions: read
           permission-checks: read
-          permission-pull-requests: read
+          permission-pull-requests: write
+          permission-contents: write
+          permission-issues: read
           permission-statuses: read
           skip-token-revoke: false
-      - name: Verify FLASH Worker and summarize current CI
+      - name: Manage only FLASH Worker PRs
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           INSTALLATION: ${{ steps.app.outputs.installation-id }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          CI_RUN: ${{ github.event.workflow_run.id }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$INSTALLATION" == 200251236 && "$APP_SLUG" == flash-worker ]]
           gh api installation/repositories --jq '[.total_count, .repositories[0].id] | @tsv' | grep -qx $'1\t1518313507'
-          repo="repos/Duylamneuuu/flash-render"
-          if [[ -n "$CI_RUN" ]]; then
-            [[ "$CI_RUN" =~ ^[0-9]+$ ]]
-            run=$(gh api "$repo/actions/runs/$CI_RUN")
-            sha=$(jq -er '.head_sha' <<< "$run")
-            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
-            prs=$(gh api "$repo/commits/$sha/pulls" --jq '[.[] | select(.base.ref == "main" and .head.repo.id == 1518313507)]')
-          else
-            prs=$(gh api "$repo/pulls?state=open&base=main&per_page=100" --jq '[.[] | select(.head.repo.id == 1518313507 and (.head.ref | startswith("flash/")))]')
-          fi
-          {
-            echo '### FLASH Worker · read-only · flash-render'
-            echo 'One repository verified. No merge or review approval is performed.'
-            if [[ -n "$CI_RUN" ]]; then
-              jq -r '"CI #\(.run_number) · \(.conclusion) · \(.head_sha[0:12])"' <<< "$run"
-            fi
-            echo 'PR | State | Current head'
-            echo '--- | --- | ---'
-            jq -r '.[] | "#\(.number) | \(.state) | \(.head.sha[0:12])"' <<< "$prs"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "Verified FLASH Worker installation $INSTALLATION on exactly one repository. PRs: $(jq length <<< "$prs")"
-
+          python3 -B scripts/flash_cloud.py
