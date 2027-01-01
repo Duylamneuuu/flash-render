@@ -173,6 +173,16 @@ fn repeat_mapping_interleaves_multiple_residue_spans_in_parent_order() {
 }
 
 #[test]
+fn repeat_mapping_exactly_merges_residues_touching_across_cycles() {
+    let transform = GroupTimeTransform::new(0, Some(RepeatRange::new(0, 10).unwrap()));
+    let spans = local_spans_to_parent(&[range(0, 1), range(9, 10)], transform, 30).unwrap();
+    assert_eq!(
+        tuple_ranges(&spans),
+        vec![(0, 1), (9, 11), (19, 21), (29, 30)]
+    );
+}
+
+#[test]
 fn repeat_output_is_bounded_and_conservative_for_long_timelines() {
     let transform = GroupTimeTransform::new(0, Some(RepeatRange::new(0, 2).unwrap()));
     let spans = local_spans_to_parent(&[range(0, 1)], transform, 3000).unwrap();

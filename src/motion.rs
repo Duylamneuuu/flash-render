@@ -568,13 +568,42 @@ fn append_repeated_residues(
         .map(|(_, (_, last))| *last)
         .max()
         .expect("non-empty entries");
+    let first_start = entries
+        .iter()
+        .map(|(dirty, (first, _))| i128::from(dirty.start()) + *first * cycle_len + offset_i128)
+        .min()
+        .expect("non-empty entries");
     let final_end = entries
         .iter()
         .map(|(dirty, (_, last))| i128::from(dirty.end()) + *last * cycle_len + offset_i128)
         .max()
         .expect("non-empty entries");
 
-    let mut considered_candidates = 0_usize;
+    // A residue covering the whole repeat emits adjacent intervals in every
+    // cycle. Collapse them arithmetically rather than iterating once per cycle.
+    if entries.len() == 1 {
+        let (dirty, (first, last)) = entries[0];
+        if dirty.start() == repeat.start() && dirty.end() == repeat.end() {
+            let start = i128::from(dirty.start()) + first * cycle_len + offset_i128;
+            let end = i128::from(dirty.end()) + last * cycle_len + offset_i128;
+            if let Some(span) = clipped_parent_span(start, end, parent_frames) {
+                append_bounded_span(spans, span);
+            }
+            return;
+        }
+    }
+
+    // With any clean gap inside a cycle, each cycle contributes at least one
+    // separate exact span. If there are more cycles than the output cap, the
+    // exact result cannot fit and the convex hull is the bounded conservative
+    // representation. Otherwise cycle iteration is bounded by the cap.
+    if last_cycle - first_cycle + 1 > MAX_REPEAT_PARENT_SPANS as i128 {
+        if let Some(span) = clipped_parent_span(first_start, final_end, parent_frames) {
+            append_bounded_span(spans, span);
+        }
+        return;
+    }
+
     'cycles: for cycle in first_cycle..=last_cycle {
         for (dirty, (first, last)) in &entries {
             if cycle < *first || cycle > *last {
@@ -585,10 +614,7 @@ fn append_repeated_residues(
             let Some(span) = clipped_parent_span(start, end, parent_frames) else {
                 continue;
             };
-            considered_candidates += 1;
-            if spans.len() >= MAX_REPEAT_PARENT_SPANS.saturating_sub(1)
-                || considered_candidates >= MAX_REPEAT_PARENT_SPANS.saturating_sub(1)
-            {
+            if spans.len() >= MAX_REPEAT_PARENT_SPANS {
                 if let Some(conservative) = clipped_parent_span(start, final_end, parent_frames) {
                     append_bounded_span(spans, conservative);
                 }
