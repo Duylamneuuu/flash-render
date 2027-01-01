@@ -72,6 +72,24 @@ def clean_review(reviews, statuses, head, number):
         and "<!-- devin-review-summary -->" in r["body"] for r in current)
 
 
+def owner_review(reviews, statuses, head):
+    # Positive approval must be bound by GitHub to this head. Never override
+    # a missing, pending or negative report from an active Devin Review.
+    if len(reviews) >= 100 or len(statuses) >= 100:
+        return False
+    if any(s["context"] == "Devin Review" for s in statuses):
+        return False
+    if any(r["state"] == "CHANGES_REQUESTED" for r in reviews):
+        return False
+    current = [r for r in reviews if r["commit_id"] == head]
+    if any(r["user"]["id"] == REVIEWER for r in current):
+        return False
+    owners = [r for r in current if r["user"]["id"] == 241148414]
+    if not owners or owners[-1]["state"] != "APPROVED":
+        return False
+    return owners[-1]["body"].startswith(f"FLASH independent review: {head}\n")
+
+
 def threads(number, head):
     query = """query($n:Int!) {repository(owner:"Duylamneuuu",name:"flash-render"){
       pullRequest(number:$n){headRefOid reviewDecision mergeStateStatus
@@ -142,7 +160,7 @@ def main():
         pr = api("pulls", "POST", title=title, head=branch, base="main",
                  body=f"Managed by FLASH Worker. Submitted head `{head}`.\n\n"
                       f"Acceptance: {read_plan()[key].test}\n\n"
-                      f"Require FLASH CI and clean Devin Review on the current commit.\n\nCloses #{issue}")
+                      f"Require FLASH CI and clean Devin Review or independently verified owner review on the current commit.\n\nCloses #{issue}")
         require(matches(pr, branch, head), "PR head changed")
         print("Opened", pr["html_url"])
         return
@@ -164,15 +182,23 @@ def main():
         time.sleep(delay)
         statuses = api(f"commits/{head}/statuses?per_page=100")
         reviews = api(f"pulls/{n}/reviews?per_page=100")
-        if clean_review(reviews, statuses, head, n) and threads(n, head):
+        approved = (clean_review(reviews, statuses, head, n)
+                    or owner_review(reviews, statuses, head))
+        if approved and threads(n, head):
             break
     else:
-        print("Held open for exact-head Devin Review, resolved threads and clean checks.")
+        print("Held open for exact-head review, resolved threads and clean checks.")
         return
     pr = api(f"pulls/{n}")
     require(matches(pr, branch, head) and pr["mergeable_state"] == "clean"
             and pr["base"]["sha"] == base and api("branches/main")["commit"]["sha"] == base
             and time.time() < END, "Refs or gates changed")
+    final_reviews = api(f"pulls/{n}/reviews?per_page=100")
+    final_statuses = api(f"commits/{head}/statuses?per_page=100")
+    require(not any(r["state"] == "CHANGES_REQUESTED" for r in final_reviews)
+            and (clean_review(final_reviews, final_statuses, head, n)
+                 or owner_review(final_reviews, final_statuses, head))
+            and threads(n, head), "Review changed")
     result = api(f"pulls/{n}/merge", "PUT", sha=head, merge_method="squash", commit_title=f"{title} (#{n})")
     require(result["merged"], "GitHub declined merge")
     print("Merged", n, result["sha"])
