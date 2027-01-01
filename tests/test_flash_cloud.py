@@ -52,3 +52,14 @@ class Cloud(unittest.TestCase):
         for bad in [dict(actor=dict(id=42)), dict(head_repository=dict(id=1)),
                     dict(event="pull_request"), dict(conclusion="skipped"), dict(path="wrong")]:
             self.assertFalse(f.submitted(dict(run, **bad)))
+
+    def test_owner_attestation(self):
+        owner = dict(state="APPROVED", user=dict(id=241148414), commit_id="tip",
+                     body="FLASH independent review: tip\nEvidence")
+        self.assertTrue(f.owner_review([owner], [], "tip"))
+        for bad in [dict(state="COMMENTED"), dict(commit_id="old"), dict(user=dict(id=3)),
+                    dict(body="LGTM"), dict(state="DISMISSED")]:
+            self.assertFalse(f.owner_review([dict(owner, **bad)], [], "tip"))
+        self.assertFalse(f.owner_review([owner], [self.status], "tip"))
+        self.assertFalse(f.owner_review([owner, self.review], [], "tip"))
+        self.assertFalse(f.owner_review([owner, dict(owner, state="CHANGES_REQUESTED")], [], "tip"))
