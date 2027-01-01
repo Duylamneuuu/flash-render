@@ -1,1 +1,262 @@
-//! FLASH cache lane. See plan/tasks.txt for the implementation contract.
+//! Frame-range cache dependency keys and invalidation rules.
+//!
+//! Cache ranges are half-open: `start` is included and `end` is excluded.
+//! The rules are conservative at frame granularity. If identity inputs do not
+//! prove a frame is unaffected, that frame is invalidated.
+
+use std::collections::BTreeSet;
+
+/// A non-empty half-open frame range `[start, end)`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FrameRange {
+    start: u32,
+    end: u32,
+}
+
+impl FrameRange {
+    /// Create a half-open range. `end` must be greater than `start`.
+    pub fn new(start: u32, end: u32) -> Result<FrameRange, String> {
+        if end <= start {
+            return Err(format!(
+                "frame range end {end} must be greater than start {start}"
+            ));
+        }
+        Ok(FrameRange { start, end })
+    }
+
+    /// First frame included in the range.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// First frame after the range; this frame itself is excluded.
+    pub fn end(&self) -> u32 {
+        self.end
+    }
+
+    /// Number of frames in the range.
+    pub fn len(&self) -> u32 {
+        self.end - self.start
+    }
+
+    /// Whether `frame` is inside the half-open range.
+    pub fn contains(&self, frame: u32) -> bool {
+        self.start <= frame && frame < self.end
+    }
+
+    /// Intersect two half-open ranges, returning `None` when they do not overlap.
+    pub fn intersection(&self, other: &FrameRange) -> Option<FrameRange> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (end > start).then_some(FrameRange { start, end })
+    }
+
+    /// Subtract another range, returning zero, one or two non-empty ranges.
+    pub fn subtract(&self, other: &FrameRange) -> Vec<FrameRange> {
+        let Some(intersection) = self.intersection(other) else {
+            return vec![*self];
+        };
+        let mut out = Vec::new();
+        if self.start < intersection.start {
+            out.push(FrameRange {
+                start: self.start,
+                end: intersection.start,
+            });
+        }
+        if intersection.end < self.end {
+            out.push(FrameRange {
+                start: intersection.end,
+                end: self.end,
+            });
+        }
+        out
+    }
+}
+
+/// Merge overlapping or adjacent half-open ranges into canonical order.
+pub fn normalize_ranges(mut ranges: Vec<FrameRange>) -> Vec<FrameRange> {
+    ranges.sort_unstable();
+    let mut merged: Vec<FrameRange> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+/// Subtract several invalid ranges from one candidate range.
+pub fn subtract_ranges(candidate: FrameRange, invalid: &[FrameRange]) -> Vec<FrameRange> {
+    let mut reusable = vec![candidate];
+    for span in invalid {
+        let mut next = Vec::new();
+        for range in reusable {
+            next.extend(range.subtract(span));
+        }
+        reusable = next;
+        if reusable.is_empty() {
+            break;
+        }
+    }
+    reusable
+}
+
+/// One ordered node's dependency fingerprint over a half-open frame span.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeDependency {
+    id: String,
+    fingerprint: u64,
+    frames: FrameRange,
+}
+
+impl NodeDependency {
+    /// Create a node dependency. IDs must be non-empty and unique within a key.
+    pub fn new(id: &str, fingerprint: u64, frames: FrameRange) -> Result<NodeDependency, String> {
+        if id.is_empty() {
+            return Err("node id must be non-empty".to_string());
+        }
+        Ok(NodeDependency {
+            id: id.to_string(),
+            fingerprint,
+            frames,
+        })
+    }
+
+    /// Stable node identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Canonical fingerprint of the node's visible content and inputs.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// Half-open frames over which this node can affect output.
+    pub fn frames(&self) -> FrameRange {
+        self.frames
+    }
+}
+
+/// Versioned dependency identity for one cached frame range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CacheKey {
+    renderer_version: String,
+    schema_version: String,
+    settings_fingerprint: u64,
+    asset_fingerprint: u64,
+    nodes: Vec<NodeDependency>,
+    frames: FrameRange,
+}
+
+impl CacheKey {
+    /// Create a key from canonical renderer, schema, settings, asset and
+    /// ordered node fingerprints. Node IDs must be unique.
+    pub fn new(
+        renderer_version: &str,
+        schema_version: &str,
+        settings_fingerprint: u64,
+        asset_fingerprint: u64,
+        nodes: Vec<NodeDependency>,
+        frames: FrameRange,
+    ) -> Result<CacheKey, String> {
+        if renderer_version.is_empty() {
+            return Err("renderer_version must be non-empty".to_string());
+        }
+        if schema_version.is_empty() {
+            return Err("schema_version must be non-empty".to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for node in &nodes {
+            if !seen.insert(node.id().to_string()) {
+                return Err(format!("duplicate node id {:?}", node.id()));
+            }
+        }
+        Ok(CacheKey {
+            renderer_version: renderer_version.to_string(),
+            schema_version: schema_version.to_string(),
+            settings_fingerprint,
+            asset_fingerprint,
+            nodes,
+            frames,
+        })
+    }
+
+    /// Half-open frame range covered by this cache entry.
+    pub fn frames(&self) -> FrameRange {
+        self.frames
+    }
+
+    /// Ordered node dependencies in painter order.
+    pub fn nodes(&self) -> &[NodeDependency] {
+        &self.nodes
+    }
+
+    /// Compute frame spans that cannot be reused when moving from this key to
+    /// an updated key. Spans outside this key's cached range are clipped away.
+    pub fn invalidation_spans(&self, updated: &CacheKey) -> Vec<FrameRange> {
+        let full = vec![self.frames];
+        if self.renderer_version != updated.renderer_version
+            || self.schema_version != updated.schema_version
+            || self.settings_fingerprint != updated.settings_fingerprint
+            || self.asset_fingerprint != updated.asset_fingerprint
+        {
+            return full;
+        }
+
+        let before_ids: Vec<&str> = self.nodes.iter().map(NodeDependency::id).collect();
+        let after_ids: Vec<&str> = updated.nodes.iter().map(NodeDependency::id).collect();
+        let before_set: BTreeSet<&str> = before_ids.iter().copied().collect();
+        let after_set: BTreeSet<&str> = after_ids.iter().copied().collect();
+
+        let mut invalid = Vec::new();
+        if before_ids == after_ids {
+            for (before, after) in self.nodes.iter().zip(&updated.nodes) {
+                if before.fingerprint != after.fingerprint {
+                    invalid.push(before.frames);
+                }
+                if before.frames != after.frames {
+                    invalid.push(before.frames);
+                    invalid.push(after.frames);
+                }
+            }
+        } else if before_set == after_set {
+            // Reordered blended nodes can change composition wherever they overlap.
+            return full;
+        } else {
+            for id in before_set.union(&after_set) {
+                let before = self.nodes.iter().find(|node| node.id() == *id);
+                let after = updated.nodes.iter().find(|node| node.id() == *id);
+                match (before, after) {
+                    (Some(before), Some(after)) => {
+                        if before.fingerprint != after.fingerprint {
+                            invalid.push(before.frames);
+                        }
+                        if before.frames != after.frames {
+                            invalid.push(before.frames);
+                            invalid.push(after.frames);
+                        }
+                    }
+                    (Some(removed), None) => invalid.push(removed.frames),
+                    (None, Some(added)) => invalid.push(added.frames),
+                    (None, None) => unreachable!("union member missing from both keys"),
+                }
+            }
+        }
+
+        normalize_ranges(invalid)
+            .iter()
+            .filter_map(|span| self.frames.intersection(span))
+            .collect()
+    }
+
+    /// Compute non-empty frame spans from this key that remain reusable under
+    /// an updated dependency key.
+    pub fn reusable_ranges(&self, updated: &CacheKey) -> Vec<FrameRange> {
+        subtract_ranges(self.frames, &self.invalidation_spans(updated))
+    }
+}
