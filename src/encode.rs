@@ -1109,21 +1109,55 @@ pub fn probe_video_metadata(path: &Path) -> Result<VideoMetadata, String> {
         ])
         .output()
         .map_err(|error| format!("failed to spawn ffprobe: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if !output.status.success() {
+        return Err(format!("ffprobe exited with {}: {stderr}", output.status));
+    }
+    if !stderr.is_empty() {
+        return Err(format!(
+            "ffprobe reported video decode errors while probing {}: {stderr}",
+            path.display()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_video_metadata_csv(&stdout)
+}
+
+/// Probe only the decoded video frame count of a finished media file with
+/// ffprobe.
+///
+/// This compatibility helper intentionally does not require stream duration
+/// metadata: containers such as Matroska can expose a valid decoded frame
+/// count while ffprobe reports duration as `N/A`. Use [`probe_video_metadata`]
+/// or [`verify_playable_video`] when validating complete MP4 playback metadata.
+pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
+    validate_output_path(path, "probe input")?;
+    let output = Command::new("ffprobe")
+        .args([
+            OsStr::new("-v"),
+            OsStr::new("error"),
+            OsStr::new("-select_streams"),
+            OsStr::new("v:0"),
+            OsStr::new("-count_frames"),
+            OsStr::new("-show_entries"),
+            OsStr::new("stream=nb_read_frames"),
+            OsStr::new("-of"),
+            OsStr::new("csv=p=0"),
+            path.as_os_str(),
+        ])
+        .output()
+        .map_err(|error| format!("failed to spawn ffprobe: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
         return Err(format!("ffprobe exited with {}: {stderr}", output.status));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_video_metadata_csv(&stdout)
-}
-
-/// Probe the decoded video frame count of a finished media file with ffprobe.
-///
-/// This compatibility helper is equivalent to
-/// `probe_video_metadata(path)?.frames()`.
-pub fn probe_video_frame_count(path: &Path) -> Result<u32, String> {
-    Ok(probe_video_metadata(path)?.frames())
+    stdout
+        .trim()
+        .parse::<u32>()
+        .map_err(|error| format!("ffprobe frame count was not an integer: {error}"))
 }
 
 /// Verify that a finished MP4 has the expected dimensions, decoded frame count

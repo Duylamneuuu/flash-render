@@ -1,11 +1,11 @@
 use flash_render::encode::{
-    probe_encoder_capabilities, probe_video_metadata, verify_playable_video, FFmpegEncoder,
-    RawVideoExport, PLAYABLE_DURATION_TOLERANCE_SECONDS,
+    probe_encoder_capabilities, probe_video_frame_count, probe_video_metadata,
+    verify_playable_video, FFmpegEncoder, RawVideoExport, PLAYABLE_DURATION_TOLERANCE_SECONDS,
 };
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process;
+use std::process::{self, Command};
 
 fn test_root(name: &str) -> PathBuf {
     let root = env::temp_dir().join(format!("flash encode playback {} {name}", process::id()));
@@ -98,6 +98,56 @@ fn invalid_media_and_probe_inputs_fail_instead_of_reporting_headers() {
 
     let missing = root.join("missing.mp4");
     assert!(probe_video_metadata(&missing).is_err());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn decode_error_output_fails_playback_even_when_metadata_still_matches() {
+    let root = test_root("damaged-video");
+    let output = encode_sample(&root, 64, 64, 24, 24);
+    let mut damaged = fs::read(&output).unwrap();
+    let corrupt_at = damaged.len() / 2;
+    damaged[corrupt_at] ^= 0xff;
+    let damaged_path = root.join("damaged.mp4");
+    fs::write(&damaged_path, damaged).unwrap();
+
+    let err = probe_video_metadata(&damaged_path)
+        .expect_err("decode errors must fail playback metadata validation");
+    assert!(err.contains("decode errors"), "unexpected error: {err}");
+    assert!(verify_playable_video(&damaged_path, 64, 64, 24, 24).is_err());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn frame_count_compatibility_probe_does_not_require_container_duration() {
+    let root = test_root("matroska-without-stream-duration");
+    let output = root.join("sample.mkv");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=16x16:r=24:d=0.5",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    assert_eq!(probe_video_frame_count(&output).unwrap(), 12);
+    let err = probe_video_metadata(&output)
+        .expect_err("Matroska stream duration is N/A in this ffprobe version");
+    assert!(
+        err.contains("duration") || err.contains("malformed"),
+        "unexpected error: {err}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
