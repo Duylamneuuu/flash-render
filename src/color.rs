@@ -9,6 +9,10 @@
 //! Linear-light conversion uses the standard sRGB transfer curve. Linear
 //! values are normalized to `0.0..=1.0`; conversion back to RGBA8 rounds to
 //! the nearest code value and validates the input range explicitly.
+//!
+//! Configurable color ramps interpolate RGB channels in linear light. Alpha is
+//! coverage rather than an sRGB code value, so alpha interpolates linearly in
+//! its own straight normalized representation.
 
 fn multiply_alpha(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
@@ -130,4 +134,70 @@ pub fn linear_to_srgb_u8(linear: f64) -> Result<u8, String> {
         1.055 * linear.powf(1.0 / 2.4) - 0.055
     };
     Ok((srgb * 255.0).round() as u8)
+}
+
+/// Sample a configurable straight RGBA8 color ramp at a normalized position.
+///
+/// Stops are `(position, color)` pairs. Positions must be finite, inside
+/// `0.0..=1.0`, strictly increasing, and there must be at least two stops.
+/// Finite sample positions outside the first/last stop are clamped so endpoint
+/// colors reproduce exactly. RGB channels interpolate in linear light using
+/// [`srgb_u8_to_linear`] and [`linear_to_srgb_u8`]; alpha interpolates linearly
+/// as straight coverage and rounds to nearest.
+pub fn sample_ramp(stops: &[(f64, [u8; 4])], position: f64) -> Result<[u8; 4], String> {
+    if stops.len() < 2 {
+        return Err(format!(
+            "ramp stops must contain at least 2 stops, got {}",
+            stops.len()
+        ));
+    }
+    for (index, (stop_position, _)) in stops.iter().enumerate() {
+        if !stop_position.is_finite() {
+            return Err(format!(
+                "ramp stop position at index {index} must be finite"
+            ));
+        }
+        if !(0.0..=1.0).contains(stop_position) {
+            return Err(format!(
+                "ramp stop position {stop_position} at index {index} is outside 0.0..=1.0"
+            ));
+        }
+        if index > 0 && *stop_position <= stops[index - 1].0 {
+            return Err(format!(
+                "ramp stop positions must strictly increase at index {index}: {} then {stop_position}",
+                stops[index - 1].0
+            ));
+        }
+    }
+    if !position.is_finite() {
+        return Err("ramp sample position must be finite".to_string());
+    }
+
+    let first = stops[0];
+    let last = stops[stops.len() - 1];
+    if position <= first.0 {
+        return Ok(first.1);
+    }
+    if position >= last.0 {
+        return Ok(last.1);
+    }
+    let index = stops
+        .windows(2)
+        .position(|window| position <= window[1].0)
+        .expect("validated ramp position is inside a stop interval");
+    let (start_position, start_color) = stops[index];
+    let (end_position, end_color) = stops[index + 1];
+    let amount = (position - start_position) / (end_position - start_position);
+
+    let mut out = [0; 4];
+    for channel in 0..3 {
+        let start = srgb_u8_to_linear(start_color[channel]);
+        let end = srgb_u8_to_linear(end_color[channel]);
+        let mixed = (start + (end - start) * amount).clamp(0.0, 1.0);
+        out[channel] = linear_to_srgb_u8(mixed)?;
+    }
+    let start_alpha = f64::from(start_color[3]);
+    let end_alpha = f64::from(end_color[3]);
+    out[3] = (start_alpha + (end_alpha - start_alpha) * amount).round() as u8;
+    Ok(out)
 }
