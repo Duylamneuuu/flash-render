@@ -38,6 +38,15 @@ fn nearest_table_policy_uses_upper_entry_at_exact_halfway_ties() {
 }
 
 #[test]
+fn binary_input_closest_to_lower_entry_does_not_use_rounded_midpoint() {
+    let stops = [(0.0, TRANSPARENT_BLACK), (1.0, WHITE)];
+    let table = RampTable::new(&stops, 5).unwrap();
+    // The exact binary value of 0.3_f64 is slightly closer to entry 1 at 0.2
+    // than entry 2 at 0.4, even though a rounded decimal midpoint suggests a tie.
+    assert_eq!(table.sample(0.3).unwrap(), table.entries()[1]);
+}
+
+#[test]
 fn exact_representable_nodes_do_not_drift_to_neighbors() {
     let stops = [(0.0, TRANSPARENT_BLACK), (1.0, WHITE)];
     let resolution = 22;

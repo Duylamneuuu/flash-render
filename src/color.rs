@@ -282,20 +282,44 @@ impl RampTable {
 }
 
 fn nearest_table_index(position: f64, resolution: usize) -> usize {
-    let scale = resolution as f64;
-    let mut index = (position * scale + 0.5).floor() as i64;
-    for _ in 0..4 {
-        let lower = (index as f64 - 0.5) / scale;
-        let upper = (index as f64 + 0.5) / scale;
-        if index > 0 && position < lower {
-            index -= 1;
-            continue;
-        }
-        if index < resolution as i64 && position >= upper {
-            index += 1;
-            continue;
-        }
-        break;
+    // `position` is finite and clamped to `0..=1`. Multiply its exact binary
+    // rational value by the small integer resolution in `u128`, then round to
+    // nearest with ties upward. This avoids choosing the wrong side when the
+    // floating-point product or a midpoint division rounds onto the input.
+    let bits = position.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent_bits - 1075)
+    };
+    if mantissa == 0 {
+        return 0;
     }
-    index.clamp(0, resolution as i64) as usize
+
+    let numerator = u128::from(mantissa) * resolution as u128;
+    let rounded = if exponent >= 0 {
+        numerator.checked_shl(exponent as u32).unwrap_or(u128::MAX)
+    } else {
+        round_half_up_power_of_two(numerator, (-exponent) as u32)
+    };
+    rounded.min(resolution as u128) as usize
+}
+
+fn round_half_up_power_of_two(numerator: u128, shift: u32) -> u128 {
+    if shift == 0 {
+        return numerator;
+    }
+    if shift >= 128 {
+        return 0;
+    }
+    let quotient = numerator >> shift;
+    let remainder = numerator & ((1u128 << shift) - 1);
+    let half = 1u128 << (shift - 1);
+    if remainder >= half {
+        quotient + 1
+    } else {
+        quotient
+    }
 }
