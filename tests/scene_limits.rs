@@ -74,3 +74,28 @@ fn accepts_eight_digit_hex_colors() {
     assert_eq!(scene.background, "#0E1420FF");
     assert_eq!(scene.nodes[0].as_rect().unwrap().fill, "#FFA82680");
 }
+
+#[test]
+fn rejects_negative_width_and_height_keyframes_with_full_paths() {
+    for (property, expected_path) in [
+        ("width", "nodes[0].keys.width[0][1]"),
+        ("height", "nodes[0].keys.height[0][1]"),
+    ] {
+        let keys = format!(r#""keys":{{"{property}":[[0,-1]]}}"#);
+        let input = valid_scene().replace(r#""keys":{"x":[[0,0],[23,144]]}"#, &keys);
+        let err = parse(&input).expect_err("negative size keyframe must fail");
+        assert!(
+            err.contains(expected_path) && err.contains("non-negative"),
+            "unexpected error for {property}: {err}"
+        );
+    }
+}
+
+#[test]
+fn accepts_zero_size_and_negative_position_keyframes() {
+    let input = valid_scene().replace(
+        r#""keys":{"x":[[0,0],[23,144]]}"#,
+        r#""keys":{"x":[[0,-8]],"y":[[0,-4]],"width":[[0,0]],"height":[[0,0]]}"#,
+    );
+    assert!(parse(&input).is_ok());
+}

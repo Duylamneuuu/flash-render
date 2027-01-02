@@ -519,6 +519,9 @@ fn parse_keyframes(
             if !value.is_finite() {
                 return Err(format!("{path}[1]: keyframe value must be finite"));
             }
+            if matches!(property.as_str(), "width" | "height") && value < 0.0 {
+                return Err(format!("{path}[1]: keyframe value must be non-negative"));
+            }
             if frame >= frames {
                 return Err(format!("{path}: frame {frame} is outside 0..{frames}"));
             }
@@ -540,10 +543,11 @@ fn parse_keyframes(
 /// Validation rejects positional arrays, unknown fields, unsupported versions,
 /// zero or oversized scene dimensions, zero frame counts, fps outside
 /// `1..=240`, malformed hex colors, unknown node kinds with their field path,
-/// duplicate IDs, negative rectangle dimensions, non-finite numeric values,
-/// unsupported animated properties, empty or unordered keyframe tracks, and
-/// keyframes outside the scene frame range. Colors are retained as strings
-/// after validating the `#RRGGBB` or `#RRGGBBAA` representation.
+/// duplicate IDs, negative rectangle dimensions or width/height keyframes,
+/// non-finite numeric values, unsupported animated properties, empty or
+/// unordered keyframe tracks, and keyframes outside the scene frame range.
+/// Colors are retained as strings after validating the `#RRGGBB` or
+/// `#RRGGBBAA` representation.
 pub fn parse(input: &str) -> Result<Scene, String> {
     let value = parse_json(input).map_err(|err| format!("scene json: {err}"))?;
     let root = object_at(&value, "")?;
