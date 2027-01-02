@@ -38,7 +38,7 @@ fn assert_showcase(
         );
         for (x, y, expected) in probes[step] {
             assert_eq!(
-                pixel(&frame, x, y),
+                pixel(frame, x, y),
                 expected,
                 "{fixture_name} frame {frame_index} pixel ({x},{y})"
             );
