@@ -1,1 +1,643 @@
-//! FLASH scene lane. See plan/tasks.txt for the implementation contract.
+//! Versioned scene types and JSON decoding.
+//!
+//! Scene v1 is a small painter-order document. This lane owns its JSON shape
+//! and validation. Parsing stays dependency-free inside this lane and exposes
+//! stable field-path errors for validation failures instead of depending on
+//! input line numbers.
+
+use std::collections::{BTreeMap, HashSet};
+
+/// Keyframes for one numeric property as `(frame, value)` pairs.
+pub type Keyframes = Vec<(u32, f64)>;
+
+/// The root v1 scene document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames: u32,
+    pub background: String,
+    /// Nodes in painter order: later nodes paint over earlier nodes.
+    pub nodes: Vec<Node>,
+}
+
+/// Node kinds supported by scene v1.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NodeKind {
+    Rect,
+}
+
+/// A v1 rectangle node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RectNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub fill: String,
+    pub keys: BTreeMap<String, Keyframes>,
+}
+
+/// One scene node in painter order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Rect(RectNode),
+}
+
+impl Node {
+    /// Stable node identifier.
+    pub fn id(&self) -> &str {
+        match self {
+            Node::Rect(node) => &node.id,
+        }
+    }
+
+    /// Discriminator for the node representation.
+    pub fn kind(&self) -> NodeKind {
+        match self {
+            Node::Rect(_) => NodeKind::Rect,
+        }
+    }
+
+    /// Rectangle payload when this node is a rectangle.
+    pub fn as_rect(&self) -> Option<&RectNode> {
+        match self {
+            Node::Rect(node) => Some(node),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number(f64, Option<u64>),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Number(_, unsigned) => *unsigned,
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(value, _) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonParser {
+    fn new(input: &str) -> Self {
+        Self {
+            chars: input.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn error(&self, message: &str) -> String {
+        format!("{message} at character {}", self.pos + 1)
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+        for expected in literal.chars() {
+            if self.peek() != Some(expected) {
+                return Err(self.error("invalid literal"));
+            }
+            self.next();
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 64 {
+            return Err(self.error("JSON nesting is too deep"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_object(depth),
+            Some('[') => self.parse_array(depth),
+            Some('"') => self.parse_string().map(JsonValue::String),
+            Some('t') => {
+                self.expect_literal("true")?;
+                Ok(JsonValue::Bool)
+            }
+            Some('f') => {
+                self.expect_literal("false")?;
+                Ok(JsonValue::Bool)
+            }
+            Some('n') => {
+                self.expect_literal("null")?;
+                Ok(JsonValue::Null)
+            }
+            Some('-' | '0'..='9') => self.parse_number(),
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.next();
+        let mut object = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.next();
+            return Ok(JsonValue::Object(object));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('"') {
+                return Err(self.error("expected an object key"));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(':') {
+                return Err(self.error("expected ':' after an object key"));
+            }
+            self.next();
+            let value = self.parse_value(depth + 1)?;
+            object.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.next();
+                }
+                Some('}') => {
+                    self.next();
+                    return Ok(JsonValue::Object(object));
+                }
+                _ => return Err(self.error("expected ',' or '}' in object")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.next();
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.next();
+            return Ok(JsonValue::Array(entries));
+        }
+        loop {
+            entries.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.next();
+                }
+                Some(']') => {
+                    self.next();
+                    return Ok(JsonValue::Array(entries));
+                }
+                _ => return Err(self.error("expected ',' or ']' in array")),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut value = 0_u32;
+        for _ in 0..4 {
+            let digit = self
+                .peek()
+                .and_then(|ch| ch.to_digit(16))
+                .ok_or_else(|| self.error("invalid unicode escape"))?;
+            self.next();
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.next() != Some('"') {
+            return Err(self.error("expected a string"));
+        }
+        let mut decoded = String::new();
+        loop {
+            let ch = self
+                .peek()
+                .ok_or_else(|| self.error("unterminated string"))?;
+            if matches!(ch, '\u{0000}'..='\u{001f}') {
+                return Err(self.error("unescaped control character in string"));
+            }
+            self.next();
+            match ch {
+                '"' => return Ok(decoded),
+                '\\' => {
+                    let escaped = self
+                        .peek()
+                        .ok_or_else(|| self.error("unterminated escape"))?;
+                    if !matches!(
+                        escaped,
+                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u'
+                    ) {
+                        return Err(self.error("unsupported string escape"));
+                    }
+                    self.next();
+                    match escaped {
+                        '"' => decoded.push('"'),
+                        '\\' => decoded.push('\\'),
+                        '/' => decoded.push('/'),
+                        'b' => decoded.push('\u{0008}'),
+                        'f' => decoded.push('\u{000c}'),
+                        'n' => decoded.push('\n'),
+                        'r' => decoded.push('\r'),
+                        't' => decoded.push('\t'),
+                        'u' => {
+                            let first = self.hex4()?;
+                            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                                if self.peek() != Some('\\') {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                self.next();
+                                if self.peek() != Some('u') {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                self.next();
+                                let second = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                return Err(self.error("unpaired unicode surrogate"));
+                            } else {
+                                first
+                            };
+                            let ch = char::from_u32(scalar)
+                                .ok_or_else(|| self.error("invalid unicode scalar"))?;
+                            decoded.push(ch);
+                        }
+                        _ => unreachable!("escape was validated before consumption"),
+                    }
+                }
+                _ => decoded.push(ch),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.next();
+        }
+        match self.peek() {
+            Some('0') => {
+                self.next();
+            }
+            Some('1'..='9') => {
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.next();
+                }
+            }
+            _ => return Err(self.error("invalid number")),
+        }
+        let mut fractional_or_exponent = false;
+        if self.peek() == Some('.') {
+            fractional_or_exponent = true;
+            self.next();
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits after decimal point"));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            fractional_or_exponent = true;
+            self.next();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.next();
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits in exponent"));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        let value: f64 = raw.parse().map_err(|_| self.error("invalid number"))?;
+        if !value.is_finite() {
+            return Err(self.error("number out of range"));
+        }
+        let unsigned = if fractional_or_exponent || raw.starts_with('-') {
+            None
+        } else {
+            raw.parse::<u64>().ok()
+        };
+        Ok(JsonValue::Number(value, unsigned))
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser::new(input);
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return Err(parser.error("trailing characters after JSON document"));
+    }
+    Ok(value)
+}
+
+fn join_path(base: &str, key: &str) -> String {
+    if base.is_empty() {
+        key.to_string()
+    } else {
+        format!("{base}.{key}")
+    }
+}
+
+fn object_at<'a>(
+    value: &'a JsonValue,
+    path: &str,
+) -> Result<&'a BTreeMap<String, JsonValue>, String> {
+    value.as_object().ok_or_else(|| {
+        if path.is_empty() {
+            "scene: expected a JSON object".to_string()
+        } else {
+            format!("{path}: expected a JSON object")
+        }
+    })
+}
+
+fn required<'a>(
+    object: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+    base: &str,
+) -> Result<&'a JsonValue, String> {
+    object
+        .get(key)
+        .ok_or_else(|| format!("{}: missing required field", join_path(base, key)))
+}
+
+fn reject_unknown_fields(
+    object: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+    base: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{}: unknown field", join_path(base, key)));
+        }
+    }
+    Ok(())
+}
+
+fn string_at(
+    object: &BTreeMap<String, JsonValue>,
+    key: &str,
+    base: &str,
+) -> Result<String, String> {
+    let path = join_path(base, key);
+    required(object, key, base)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{path}: expected a string"))
+}
+
+fn u32_at(object: &BTreeMap<String, JsonValue>, key: &str, base: &str) -> Result<u32, String> {
+    let path = join_path(base, key);
+    let value = required(object, key, base)?
+        .as_u64()
+        .ok_or_else(|| format!("{path}: expected an unsigned integer"))?;
+    u32::try_from(value).map_err(|_| format!("{path}: integer {value} exceeds u32"))
+}
+
+fn f64_at(object: &BTreeMap<String, JsonValue>, key: &str, base: &str) -> Result<f64, String> {
+    let path = join_path(base, key);
+    let value = required(object, key, base)?
+        .as_f64()
+        .ok_or_else(|| format!("{path}: expected a number"))?;
+    finite(value, &path)
+}
+
+fn finite(value: f64, path: &str) -> Result<f64, String> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(format!("{path}: value must be finite"))
+    }
+}
+
+fn parse_keyframes(
+    value: &JsonValue,
+    frames: u32,
+    node_path: &str,
+) -> Result<BTreeMap<String, Keyframes>, String> {
+    let keys_path = join_path(node_path, "keys");
+    let keys = object_at(value, &keys_path)?;
+    let mut decoded = BTreeMap::new();
+    for (property, track_value) in keys {
+        if !matches!(property.as_str(), "x" | "y" | "width" | "height") {
+            return Err(format!(
+                "{keys_path}.{property}: unsupported animated property"
+            ));
+        }
+        let property_path = format!("{keys_path}.{property}");
+        let entries = track_value
+            .as_array()
+            .ok_or_else(|| format!("{property_path}: expected an array of keyframes"))?;
+        if entries.is_empty() {
+            return Err(format!("{property_path}: keyframe track must not be empty"));
+        }
+        let mut track = Vec::with_capacity(entries.len());
+        let mut previous = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let path = format!("{property_path}[{index}]");
+            let pair = entry
+                .as_array()
+                .ok_or_else(|| format!("{path}: expected [frame, value]"))?;
+            if pair.len() != 2 {
+                return Err(format!("{path}: expected exactly [frame, value]"));
+            }
+            let frame_value = pair[0]
+                .as_u64()
+                .ok_or_else(|| format!("{path}[0]: expected an unsigned integer frame"))?;
+            let frame = u32::try_from(frame_value)
+                .map_err(|_| format!("{path}[0]: frame {frame_value} exceeds u32"))?;
+            let value = pair[1]
+                .as_f64()
+                .ok_or_else(|| format!("{path}[1]: expected a number"))?;
+            if !value.is_finite() {
+                return Err(format!("{path}[1]: keyframe value must be finite"));
+            }
+            if frame >= frames {
+                return Err(format!("{path}: frame {frame} is outside 0..{frames}"));
+            }
+            if let Some(previous_frame) = previous {
+                if frame <= previous_frame {
+                    return Err(format!("{path}: keyframe frames must strictly increase"));
+                }
+            }
+            previous = Some(frame);
+            track.push((frame, value));
+        }
+        decoded.insert(property.clone(), track);
+    }
+    Ok(decoded)
+}
+
+/// Parse and validate a v1 scene JSON document.
+///
+/// Validation rejects positional arrays, unknown fields, unsupported versions,
+/// zero scene dimensions or frame counts, fps outside `1..=240`, unknown node
+/// kinds with their field path, duplicate IDs, negative rectangle dimensions,
+/// non-finite numeric values, unsupported animated properties, empty or
+/// unordered keyframe tracks, and keyframes outside the scene frame range.
+/// Colors are retained as strings; color syntax validation belongs to a later
+/// scene-limits card.
+pub fn parse(input: &str) -> Result<Scene, String> {
+    let value = parse_json(input).map_err(|err| format!("scene json: {err}"))?;
+    let root = object_at(&value, "")?;
+
+    let version = u32_at(root, "version", "")?;
+    if version != 1 {
+        return Err(format!(
+            "version: unsupported scene version {version}; expected 1"
+        ));
+    }
+    reject_unknown_fields(
+        root,
+        &[
+            "version",
+            "width",
+            "height",
+            "fps",
+            "frames",
+            "background",
+            "nodes",
+        ],
+        "",
+    )?;
+
+    let width = u32_at(root, "width", "")?;
+    let height = u32_at(root, "height", "")?;
+    let fps = u32_at(root, "fps", "")?;
+    let frames = u32_at(root, "frames", "")?;
+    let background = string_at(root, "background", "")?;
+    if width == 0 {
+        return Err("width: scene width must be greater than zero".to_string());
+    }
+    if height == 0 {
+        return Err("height: scene height must be greater than zero".to_string());
+    }
+    if !(1..=240).contains(&fps) {
+        return Err(format!("fps: expected 1..=240, got {fps}"));
+    }
+    if frames == 0 {
+        return Err("frames: scene frame count must be greater than zero".to_string());
+    }
+
+    let nodes_value = required(root, "nodes", "")?;
+    let node_values = nodes_value
+        .as_array()
+        .ok_or_else(|| "nodes: expected an array".to_string())?;
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::with_capacity(node_values.len());
+    for (index, node_value) in node_values.iter().enumerate() {
+        let path = format!("nodes[{index}]");
+        let node_object = object_at(node_value, &path)?;
+        let kind = string_at(node_object, "kind", &path)?;
+        if kind != "rect" {
+            return Err(format!(
+                "{path}.kind: unknown node kind {kind:?}; expected \"rect\""
+            ));
+        }
+        reject_unknown_fields(
+            node_object,
+            &["id", "kind", "x", "y", "width", "height", "fill", "keys"],
+            &path,
+        )?;
+
+        let id = string_at(node_object, "id", &path)?;
+        if id.is_empty() {
+            return Err(format!("{path}.id: node id must not be empty"));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("{path}.id: duplicate node id {id:?}"));
+        }
+        let x = f64_at(node_object, "x", &path)?;
+        let y = f64_at(node_object, "y", &path)?;
+        let width = f64_at(node_object, "width", &path)?;
+        let height = f64_at(node_object, "height", &path)?;
+        if width < 0.0 {
+            return Err(format!("{path}.width: width must be non-negative"));
+        }
+        if height < 0.0 {
+            return Err(format!("{path}.height: height must be non-negative"));
+        }
+        let fill = string_at(node_object, "fill", &path)?;
+        let keys = match node_object.get("keys") {
+            Some(value) => parse_keyframes(value, frames, &path)?,
+            None => BTreeMap::new(),
+        };
+        nodes.push(Node::Rect(RectNode {
+            id,
+            x,
+            y,
+            width,
+            height,
+            fill,
+            keys,
+        }));
+    }
+
+    Ok(Scene {
+        width,
+        height,
+        fps,
+        frames,
+        background,
+        nodes,
+    })
+}
