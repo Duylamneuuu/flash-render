@@ -7,6 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from flash_receipt import decision
 from queue_lib import read_plan
 from worker import END
 
@@ -25,7 +26,7 @@ def api(path, method="GET", **body):
     if body:
         cmd += ["--input", "-"]
     result = subprocess.run(cmd, input=json.dumps(body) if body else None,
-                            text=True, stdout=subprocess.PIPE, check=True)
+                            text=True, encoding="utf-8", stdout=subprocess.PIPE, check=True)
     return json.loads(result.stdout)
 
 
@@ -88,6 +89,18 @@ def owner_review(reviews, statuses, head):
     if not owners or owners[-1]["state"] != "APPROVED":
         return False
     return owners[-1]["body"].startswith(f"FLASH independent review: {head}\n")
+
+
+def review_ready(reviews, statuses, head, base, number):
+    """Signed feedback can stop a merge. PASS alone does not grant approval."""
+    if (len(statuses) >= 100 or len(reviews) >= 100
+            or any(r["state"] == "CHANGES_REQUESTED" for r in reviews)):
+        return False
+    verdict = decision(reviews, number, base, head, time.time())
+    if verdict in ("BLOCK", "HOLD"):
+        return False
+    return (clean_review(reviews, statuses, head, number)
+            or owner_review(reviews, statuses, head))
 
 
 def threads(number, head):
@@ -198,8 +211,7 @@ def main():
         time.sleep(delay)
         statuses = api(f"commits/{head}/statuses?per_page=100")
         reviews = api(f"pulls/{n}/reviews?per_page=100")
-        approved = (clean_review(reviews, statuses, head, n)
-                    or owner_review(reviews, statuses, head))
+        approved = review_ready(reviews, statuses, head, base, n)
         if approved and threads(n, head):
             break
     else:
@@ -211,9 +223,7 @@ def main():
             and time.time() < END, "Refs or gates changed")
     final_reviews = api(f"pulls/{n}/reviews?per_page=100")
     final_statuses = api(f"commits/{head}/statuses?per_page=100")
-    require(not any(r["state"] == "CHANGES_REQUESTED" for r in final_reviews)
-            and (clean_review(final_reviews, final_statuses, head, n)
-                 or owner_review(final_reviews, final_statuses, head))
+    require(review_ready(final_reviews, final_statuses, head, base, n)
             and threads(n, head), "Review changed")
     result = api(f"pulls/{n}/merge", "PUT", sha=head, merge_method="squash", commit_title=f"{title} (#{n})")
     require(result["merged"], "GitHub declined merge")
