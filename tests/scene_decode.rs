@@ -159,3 +159,23 @@ fn unknown_named_fields_report_field_paths() {
     let err = parse(&input).expect_err("unknown node field must fail");
     assert!(err.contains("nodes[0].extra"), "{err}");
 }
+
+#[test]
+fn json_string_escapes_and_unicode_are_decoded() {
+    let input = valid_scene().replace("#0E1420", r#"A\nB\u0021\uD83D\uDE00"#);
+    let scene = parse(&input).unwrap();
+    assert_eq!(scene.background, "A\nB!😀");
+}
+
+#[test]
+fn malformed_json_boundaries_are_rejected_before_validation() {
+    for malformed in [
+        r#"{"version":1,}"#,
+        r#"{"version":01}"#,
+        r#"{"version":1} trailing"#,
+        "[\"unterminated",
+    ] {
+        let err = parse(malformed).expect_err("malformed JSON must fail");
+        assert!(err.contains("scene json"), "{err}");
+    }
+}

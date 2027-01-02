@@ -1,8 +1,9 @@
 //! Versioned scene types and JSON decoding.
 //!
 //! Scene v1 is a small painter-order document. This lane owns its JSON shape
-//! and validation. Parsing uses serde, but exposes stable field-path errors for
-//! validation failures instead of depending on input line numbers.
+//! and validation. Parsing stays dependency-free inside this lane and exposes
+//! stable field-path errors for validation failures instead of depending on
+//! input line numbers.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -68,6 +69,300 @@ impl Node {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number(f64, Option<u64>),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Number(_, unsigned) => *unsigned,
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(value, _) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonParser {
+    fn new(input: &str) -> Self {
+        Self {
+            chars: input.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn error(&self, message: &str) -> String {
+        format!("{message} at character {}", self.pos + 1)
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+        for expected in literal.chars() {
+            if self.next() != Some(expected) {
+                return Err(self.error("invalid literal"));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 64 {
+            return Err(self.error("JSON nesting is too deep"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_object(depth),
+            Some('[') => self.parse_array(depth),
+            Some('"') => self.parse_string().map(JsonValue::String),
+            Some('t') => {
+                self.expect_literal("true")?;
+                Ok(JsonValue::Bool)
+            }
+            Some('f') => {
+                self.expect_literal("false")?;
+                Ok(JsonValue::Bool)
+            }
+            Some('n') => {
+                self.expect_literal("null")?;
+                Ok(JsonValue::Null)
+            }
+            Some('-' | '0'..='9') => self.parse_number(),
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.next();
+        let mut object = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.next();
+            return Ok(JsonValue::Object(object));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some('"') {
+                return Err(self.error("expected an object key"));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.next() != Some(':') {
+                return Err(self.error("expected ':' after an object key"));
+            }
+            let value = self.parse_value(depth + 1)?;
+            object.insert(key, value);
+            self.skip_ws();
+            match self.next() {
+                Some(',') => {}
+                Some('}') => return Ok(JsonValue::Object(object)),
+                _ => return Err(self.error("expected ',' or '}' in object")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.next();
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.next();
+            return Ok(JsonValue::Array(entries));
+        }
+        loop {
+            entries.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            match self.next() {
+                Some(',') => {}
+                Some(']') => return Ok(JsonValue::Array(entries)),
+                _ => return Err(self.error("expected ',' or ']' in array")),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut value = 0_u32;
+        for _ in 0..4 {
+            let digit = self
+                .next()
+                .and_then(|ch| ch.to_digit(16))
+                .ok_or_else(|| self.error("invalid unicode escape"))?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.next() != Some('"') {
+            return Err(self.error("expected a string"));
+        }
+        let mut decoded = String::new();
+        loop {
+            let ch = self
+                .next()
+                .ok_or_else(|| self.error("unterminated string"))?;
+            match ch {
+                '"' => return Ok(decoded),
+                '\\' => {
+                    let escaped = self
+                        .next()
+                        .ok_or_else(|| self.error("unterminated escape"))?;
+                    match escaped {
+                        '"' => decoded.push('"'),
+                        '\\' => decoded.push('\\'),
+                        '/' => decoded.push('/'),
+                        'b' => decoded.push('\u{0008}'),
+                        'f' => decoded.push('\u{000c}'),
+                        'n' => decoded.push('\n'),
+                        'r' => decoded.push('\r'),
+                        't' => decoded.push('\t'),
+                        'u' => {
+                            let first = self.hex4()?;
+                            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                                if self.next() != Some('\\') || self.next() != Some('u') {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                let second = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                return Err(self.error("unpaired unicode surrogate"));
+                            } else {
+                                first
+                            };
+                            let ch = char::from_u32(scalar)
+                                .ok_or_else(|| self.error("invalid unicode scalar"))?;
+                            decoded.push(ch);
+                        }
+                        _ => return Err(self.error("unsupported string escape")),
+                    }
+                }
+                '\u{0000}'..='\u{001f}' => {
+                    return Err(self.error("unescaped control character in string"));
+                }
+                _ => decoded.push(ch),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.next();
+        }
+        match self.peek() {
+            Some('0') => {
+                self.next();
+            }
+            Some('1'..='9') => {
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.next();
+                }
+            }
+            _ => return Err(self.error("invalid number")),
+        }
+        let mut fractional_or_exponent = false;
+        if self.peek() == Some('.') {
+            fractional_or_exponent = true;
+            self.next();
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits after decimal point"));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            fractional_or_exponent = true;
+            self.next();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.next();
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits in exponent"));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        let value: f64 = raw.parse().map_err(|_| self.error("invalid number"))?;
+        if !value.is_finite() {
+            return Err(self.error("number out of range"));
+        }
+        let unsigned = if fractional_or_exponent || raw.starts_with('-') {
+            None
+        } else {
+            raw.parse::<u64>().ok()
+        };
+        Ok(JsonValue::Number(value, unsigned))
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser::new(input);
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return Err(parser.error("trailing characters after JSON document"));
+    }
+    Ok(value)
+}
+
 fn join_path(base: &str, key: &str) -> String {
     if base.is_empty() {
         key.to_string()
@@ -77,9 +372,9 @@ fn join_path(base: &str, key: &str) -> String {
 }
 
 fn object_at<'a>(
-    value: &'a serde_json::Value,
+    value: &'a JsonValue,
     path: &str,
-) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+) -> Result<&'a BTreeMap<String, JsonValue>, String> {
     value.as_object().ok_or_else(|| {
         if path.is_empty() {
             "scene: expected a JSON object".to_string()
@@ -90,17 +385,17 @@ fn object_at<'a>(
 }
 
 fn required<'a>(
-    object: &'a serde_json::Map<String, serde_json::Value>,
+    object: &'a BTreeMap<String, JsonValue>,
     key: &str,
     base: &str,
-) -> Result<&'a serde_json::Value, String> {
+) -> Result<&'a JsonValue, String> {
     object
         .get(key)
         .ok_or_else(|| format!("{}: missing required field", join_path(base, key)))
 }
 
 fn reject_unknown_fields(
-    object: &serde_json::Map<String, serde_json::Value>,
+    object: &BTreeMap<String, JsonValue>,
     allowed: &[&str],
     base: &str,
 ) -> Result<(), String> {
@@ -113,7 +408,7 @@ fn reject_unknown_fields(
 }
 
 fn string_at(
-    object: &serde_json::Map<String, serde_json::Value>,
+    object: &BTreeMap<String, JsonValue>,
     key: &str,
     base: &str,
 ) -> Result<String, String> {
@@ -124,11 +419,7 @@ fn string_at(
         .ok_or_else(|| format!("{path}: expected a string"))
 }
 
-fn u32_at(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    base: &str,
-) -> Result<u32, String> {
+fn u32_at(object: &BTreeMap<String, JsonValue>, key: &str, base: &str) -> Result<u32, String> {
     let path = join_path(base, key);
     let value = required(object, key, base)?
         .as_u64()
@@ -136,11 +427,7 @@ fn u32_at(
     u32::try_from(value).map_err(|_| format!("{path}: integer {value} exceeds u32"))
 }
 
-fn f64_at(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    base: &str,
-) -> Result<f64, String> {
+fn f64_at(object: &BTreeMap<String, JsonValue>, key: &str, base: &str) -> Result<f64, String> {
     let path = join_path(base, key);
     let value = required(object, key, base)?
         .as_f64()
@@ -157,7 +444,7 @@ fn finite(value: f64, path: &str) -> Result<f64, String> {
 }
 
 fn parse_keyframes(
-    value: &serde_json::Value,
+    value: &JsonValue,
     frames: u32,
     node_path: &str,
 ) -> Result<BTreeMap<String, Keyframes>, String> {
@@ -224,8 +511,7 @@ fn parse_keyframes(
 /// Colors are retained as strings; color syntax validation belongs to a later
 /// scene-limits card.
 pub fn parse(input: &str) -> Result<Scene, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(input).map_err(|err| format!("scene json: {err}"))?;
+    let value = parse_json(input).map_err(|err| format!("scene json: {err}"))?;
     let root = object_at(&value, "")?;
 
     let version = u32_at(root, "version", "")?;
