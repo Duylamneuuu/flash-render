@@ -1,0 +1,298 @@
+{
+  "version": 1,
+  "width": 96,
+  "height": 54,
+  "fps": 24,
+  "frames": 24,
+  "background": "#081018",
+  "nodes": [
+    {
+      "id": "tile-r0-c0",
+      "kind": "rect",
+      "x": 2,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#3A506B",
+      "keys": {
+        "x": [
+          [
+            0,
+            2
+          ],
+          [
+            23,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r0-c1",
+      "kind": "rect",
+      "x": 13,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#5C6B73"
+    },
+    {
+      "id": "tile-r0-c2",
+      "kind": "rect",
+      "x": 24,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#9C6644"
+    },
+    {
+      "id": "tile-r0-c3",
+      "kind": "rect",
+      "x": 35,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#6B4226"
+    },
+    {
+      "id": "tile-r0-c4",
+      "kind": "rect",
+      "x": 46,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#7F5539",
+      "keys": {
+        "x": [
+          [
+            0,
+            46
+          ],
+          [
+            23,
+            47
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r0-c5",
+      "kind": "rect",
+      "x": 57,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#B08968"
+    },
+    {
+      "id": "tile-r0-c6",
+      "kind": "rect",
+      "x": 68,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#606C38"
+    },
+    {
+      "id": "tile-r0-c7",
+      "kind": "rect",
+      "x": 79,
+      "y": 2,
+      "width": 13,
+      "height": 11,
+      "fill": "#283618"
+    },
+    {
+      "id": "tile-r1-c0",
+      "kind": "rect",
+      "x": 2,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#6B4226",
+      "keys": {
+        "x": [
+          [
+            0,
+            2
+          ],
+          [
+            23,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r1-c1",
+      "kind": "rect",
+      "x": 13,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#7F5539"
+    },
+    {
+      "id": "tile-r1-c2",
+      "kind": "rect",
+      "x": 24,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#B08968"
+    },
+    {
+      "id": "tile-r1-c3",
+      "kind": "rect",
+      "x": 35,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#606C38"
+    },
+    {
+      "id": "tile-r1-c4",
+      "kind": "rect",
+      "x": 46,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#283618",
+      "keys": {
+        "x": [
+          [
+            0,
+            46
+          ],
+          [
+            23,
+            47
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r1-c5",
+      "kind": "rect",
+      "x": 57,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#3A506B"
+    },
+    {
+      "id": "tile-r1-c6",
+      "kind": "rect",
+      "x": 68,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#5C6B73"
+    },
+    {
+      "id": "tile-r1-c7",
+      "kind": "rect",
+      "x": 79,
+      "y": 12,
+      "width": 13,
+      "height": 11,
+      "fill": "#9C6644"
+    },
+    {
+      "id": "tile-r2-c0",
+      "kind": "rect",
+      "x": 2,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#606C38",
+      "keys": {
+        "x": [
+          [
+            0,
+            2
+          ],
+          [
+            23,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r2-c1",
+      "kind": "rect",
+      "x": 13,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#283618"
+    },
+    {
+      "id": "tile-r2-c2",
+      "kind": "rect",
+      "x": 24,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#3A506B"
+    },
+    {
+      "id": "tile-r2-c3",
+      "kind": "rect",
+      "x": 35,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#5C6B73"
+    },
+    {
+      "id": "tile-r2-c4",
+      "kind": "rect",
+      "x": 46,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#9C6644",
+      "keys": {
+        "x": [
+          [
+            0,
+            46
+          ],
+          [
+            23,
+            47
+          ]
+        ]
+      }
+    },
+    {
+      "id": "tile-r2-c5",
+      "kind": "rect",
+      "x": 57,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#6B4226"
+    },
+    {
+      "id": "tile-r2-c6",
+      "kind": "rect",
+      "x": 68,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#7F5539"
+    },
+    {
+      "id": "tile-r2-c7",
+      "kind": "rect",
+      "x": 79,
+      "y": 22,
+      "width": 13,
+      "height": 11,
+      "fill": "#B08968"
+    }
+  ]
+}
