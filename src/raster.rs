@@ -10,7 +10,7 @@ use crate::canvas::{Frame, MAX_AXIS, MAX_PIXELS};
 use crate::color;
 use crate::geometry::Rect;
 use crate::motion;
-use crate::scene::{Node, Scene};
+use crate::scene::Scene;
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -492,8 +492,13 @@ pub fn render_frame(scene: &Scene, index: u32) -> Result<Frame, String> {
     }
 
     for (node_index, node) in scene.nodes.iter().enumerate() {
-        let Node::Rect(rect_node) = node;
         let base_path = format!("nodes[{node_index}]");
+        let rect_node = node.as_rect().ok_or_else(|| {
+            format!(
+                "{base_path}.kind: unsupported node kind {:?} for rectangle rasterization",
+                node.kind()
+            )
+        })?;
         let x = animated_origin(rect_node.x, rect_node.keys.get("x"), index)
             .map_err(|err| format!("{base_path}.x: {err}"))?;
         let y = animated_origin(rect_node.y, rect_node.keys.get("y"), index)

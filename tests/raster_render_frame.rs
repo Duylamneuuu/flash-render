@@ -59,8 +59,9 @@ fn invalid_frame_index_and_malformed_colors_are_errors() {
     assert!(err.contains("background"), "{err}");
 
     let mut bad_fill = scene;
-    let Node::Rect(rect) = &mut bad_fill.nodes[0];
+    let mut rect = bad_fill.nodes[0].as_rect().unwrap().clone();
     rect.fill = "#FFA82".to_string();
+    bad_fill.nodes[0] = Node::Rect(rect);
     let err = render_frame(&bad_fill, 0).expect_err("fill syntax must be validated");
     assert!(err.contains("nodes[0].fill"), "{err}");
 }
