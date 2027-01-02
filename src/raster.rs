@@ -11,11 +11,13 @@ use crate::color;
 use crate::geometry::{AffineTransform, FloatRect, Rect};
 use crate::image::ImageAssetCache;
 use crate::motion::{self, GroupTimeTransform, RepeatRange};
-use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
+use crate::scene::{fingerprint_scene, GroupBlendMode, LayerFingerprint, Node, Scene, TextAlign};
 use crate::text::{
     glyph_bitmap, glyph_metrics, layout_text, TextAlignment, GLYPH_HEIGHT, LINE_ADVANCE,
     MAX_GLYPH_WIDTH,
 };
+use std::collections::BTreeSet;
+use std::io::Read;
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -697,6 +699,49 @@ impl<'a> AssetResolver<'a> {
             .decode_png_cached(source)
             .map_err(|err| format!("{path}: {err}"))
     }
+
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.cache
+            .as_deref()
+            .map(|cache| cache.root().to_path_buf())
+    }
+
+    fn asset_fingerprint(&mut self, source: &str) -> Result<u64, String> {
+        let Some(cache) = self.cache.as_deref() else {
+            return Err(format!(
+                "static background asset {source:?} requires an ImageAssetCache"
+            ));
+        };
+        let path = cache.resolve_asset_path(source)?;
+        let mut file = std::fs::File::open(&path)
+            .map_err(|err| format!("static background asset {source:?} read failed: {err}"))?;
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |byte: u8, fingerprint: &mut u64| {
+            *fingerprint ^= u64::from(byte);
+            *fingerprint = fingerprint.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for byte in file
+            .metadata()
+            .map_err(|err| format!("static background asset {source:?} metadata failed: {err}"))?
+            .len()
+            .to_le_bytes()
+        {
+            mix(byte, &mut fingerprint);
+        }
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|err| format!("static background asset {source:?} read failed: {err}"))?;
+            if read == 0 {
+                break;
+            }
+            for byte in &buffer[..read] {
+                mix(*byte, &mut fingerprint);
+            }
+        }
+        Ok(fingerprint)
+    }
 }
 
 fn animated_positive_extent(
@@ -1084,23 +1129,270 @@ fn render_nodes(
     Ok(())
 }
 
-fn render_frame_inner(
-    scene: &Scene,
-    index: u32,
-    assets: &mut AssetResolver,
-) -> Result<Frame, String> {
+fn node_is_time_independent(node: &Node) -> bool {
+    match node {
+        Node::Rect(node) => node.keys.is_empty(),
+        Node::Circle(node) => node.keys.is_empty(),
+        Node::Image(node) => node.keys.is_empty(),
+        Node::Text(node) => node.keys.is_empty(),
+        Node::Group(node) => {
+            node.keys.is_empty()
+                && node.offset == 0
+                && node.repeat.is_none()
+                && node.children.iter().all(node_is_time_independent)
+        }
+    }
+}
+
+fn static_background_prefix_len(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .take_while(|node| node_is_time_independent(node))
+        .count()
+}
+
+fn validate_frame_index(scene: &Scene, index: u32) -> Result<(), String> {
     let clock = motion::FrameClock::new(scene.fps, scene.frames)
         .map_err(|err| format!("scene timing: {err}"))?;
     clock
         .validate_frame(index)
-        .map_err(|err| format!("frame index: {err}"))?;
+        .map_err(|err| format!("frame index: {err}"))
+}
 
+fn frame_initialized_to_background(scene: &Scene) -> Result<Frame, String> {
     let background =
         color::parse_hex(&scene.background).map_err(|err| format!("background: {err}"))?;
     let mut frame = Frame::new(scene.width, scene.height)?;
     for pixel in frame.bytes_mut().as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&background);
     }
+    Ok(frame)
+}
+
+fn copy_frame_checked(frame: &Frame) -> Result<Frame, String> {
+    let mut copy = Frame::new(frame.width(), frame.height())?;
+    copy.bytes_mut().copy_from_slice(frame.bytes());
+    Ok(copy)
+}
+
+fn render_static_background(
+    scene: &Scene,
+    static_layers: usize,
+    assets: &mut AssetResolver,
+) -> Result<Frame, String> {
+    validate_frame_index(scene, 0)?;
+    let mut frame = frame_initialized_to_background(scene)?;
+    render_nodes(
+        &scene.nodes[..static_layers],
+        &mut frame,
+        0,
+        0,
+        &RenderContext::root(),
+        0,
+        "nodes",
+        assets,
+    )?;
+    Ok(frame)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StaticAssetInput {
+    source: String,
+    fingerprint: u64,
+}
+
+fn collect_image_sources(nodes: &[Node], sources: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            Node::Image(node) => {
+                sources.insert(node.source.clone());
+            }
+            Node::Group(node) => collect_image_sources(&node.children, sources),
+            Node::Rect(_) | Node::Circle(_) | Node::Text(_) => {}
+        }
+    }
+}
+
+fn static_asset_inputs(
+    nodes: &[Node],
+    assets: &mut AssetResolver,
+) -> Result<Vec<StaticAssetInput>, String> {
+    let mut sources = BTreeSet::new();
+    collect_image_sources(nodes, &mut sources);
+    sources
+        .into_iter()
+        .map(|source| {
+            let fingerprint = assets.asset_fingerprint(&source)?;
+            Ok(StaticAssetInput {
+                source,
+                fingerprint,
+            })
+        })
+        .collect()
+}
+
+fn render_static_background_snapshot(
+    scene: &Scene,
+    static_layers: usize,
+    assets: &mut AssetResolver,
+) -> Result<(Frame, Vec<StaticAssetInput>), String> {
+    let before = static_asset_inputs(&scene.nodes[..static_layers], assets)?;
+    let background = render_static_background(scene, static_layers, assets)?;
+    let after = static_asset_inputs(&scene.nodes[..static_layers], assets)?;
+    if before != after {
+        return Err(
+            "static background asset bytes changed while snapshotting; retry construction"
+                .to_string(),
+        );
+    }
+    Ok((background, after))
+}
+
+/// Reusable rasterization of the time-independent root-layer prefix.
+///
+/// The cache is deliberately conservative: only root layers before the first
+/// keyframed, delayed, repeated or otherwise time-dependent layer are reused.
+/// This keeps reuse correct when moving foreground nodes overlap the static
+/// background, because every suffix layer is rasterized again over an exact
+/// copy of the cached pixels for each frame. Nested groups are reusable only
+/// when their complete subtree is time-independent.
+///
+/// Scene settings and the fingerprint of the cached prefix are checked before
+/// every reused render. Edits to later dynamic layers do not invalidate the
+/// cache; edits, removals or insertions affecting the prefix return an error
+/// rather than emitting stale pixels. Static image inputs are decoded from the
+/// current project bytes with a fresh internal asset cache at construction,
+/// then fingerprinted and checked on every reused render; replacement, deletion
+/// or use without an asset cache is an explicit error. The fingerprint is a
+/// cache identity optimization, not a cryptographic integrity proof.
+pub struct StaticBackgroundRenderer {
+    static_layers: usize,
+    settings: u64,
+    layer_identity: Vec<LayerFingerprint>,
+    asset_inputs: Vec<StaticAssetInput>,
+    background: Frame,
+}
+
+impl StaticBackgroundRenderer {
+    fn build(scene: &Scene, assets: &mut AssetResolver) -> Result<Self, String> {
+        let static_layers = static_background_prefix_len(&scene.nodes);
+        let (background, asset_inputs) = if let Some(root) = assets.project_root() {
+            // Decode static image inputs through a fresh cache so entries already
+            // retained by the caller's cache cannot make the snapshot belong to
+            // an older asset generation. The caller's cache is still used for
+            // dynamic suffix images during later frame rendering.
+            let mut fresh_cache = ImageAssetCache::new(root)
+                .map_err(|err| format!("static background asset cache: {err}"))?;
+            let mut fresh_assets = AssetResolver::with_cache(&mut fresh_cache);
+            render_static_background_snapshot(scene, static_layers, &mut fresh_assets)?
+        } else {
+            render_static_background_snapshot(scene, static_layers, assets)?
+        };
+        let fingerprint = fingerprint_scene(scene);
+        Ok(StaticBackgroundRenderer {
+            static_layers,
+            settings: fingerprint.settings(),
+            layer_identity: fingerprint.layers()[..static_layers].to_vec(),
+            asset_inputs,
+            background,
+        })
+    }
+
+    /// Build a reuse cache for a scene whose static prefix has no image nodes.
+    ///
+    /// If the reusable prefix contains an image this constructor returns an
+    /// explicit asset-cache error; use [`Self::with_assets`] for image scenes.
+    pub fn new(scene: &Scene) -> Result<Self, String> {
+        Self::build(scene, &mut AssetResolver::without_assets())
+    }
+
+    /// Build a reuse cache with a project image asset cache.
+    pub fn with_assets(scene: &Scene, assets: &mut ImageAssetCache) -> Result<Self, String> {
+        Self::build(scene, &mut AssetResolver::with_cache(assets))
+    }
+
+    /// Number of bottom root layers whose rasterized pixels are reused.
+    pub fn reused_layer_count(&self) -> usize {
+        self.static_layers
+    }
+
+    fn validate_scene_identity(&self, scene: &Scene) -> Result<(), String> {
+        let fingerprint = fingerprint_scene(scene);
+        if fingerprint.settings() != self.settings {
+            return Err("static background reuse: scene settings changed".to_string());
+        }
+        if fingerprint.layers().len() < self.static_layers
+            || fingerprint.layers()[..self.static_layers] != self.layer_identity
+        {
+            return Err("static background reuse: cached layer prefix changed".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_asset_inputs(&self, assets: &mut AssetResolver) -> Result<(), String> {
+        for input in &self.asset_inputs {
+            let current = assets.asset_fingerprint(&input.source)?;
+            if current != input.fingerprint {
+                return Err(format!(
+                    "static background reuse: asset bytes changed for {:?}",
+                    input.source
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn render_inner(
+        &self,
+        scene: &Scene,
+        index: u32,
+        assets: &mut AssetResolver,
+    ) -> Result<Frame, String> {
+        validate_frame_index(scene, index)?;
+        self.validate_scene_identity(scene)?;
+        self.validate_asset_inputs(assets)?;
+        let mut frame = copy_frame_checked(&self.background)
+            .map_err(|err| format!("static background reuse copy: {err}"))?;
+        render_nodes(
+            &scene.nodes[self.static_layers..],
+            &mut frame,
+            0,
+            0,
+            &RenderContext::root(),
+            index,
+            "nodes",
+            assets,
+        )?;
+        Ok(frame)
+    }
+
+    /// Render one frame using cached static background pixels.
+    ///
+    /// Dynamic suffix image nodes require [`Self::render_frame_with_assets`].
+    /// Frame indexes and scene identity are validated exactly before reuse.
+    pub fn render_frame(&self, scene: &Scene, index: u32) -> Result<Frame, String> {
+        self.render_inner(scene, index, &mut AssetResolver::without_assets())
+    }
+
+    /// Render one frame using cached static background pixels and asset input
+    /// for dynamic suffix image nodes.
+    pub fn render_frame_with_assets(
+        &self,
+        scene: &Scene,
+        index: u32,
+        assets: &mut ImageAssetCache,
+    ) -> Result<Frame, String> {
+        self.render_inner(scene, index, &mut AssetResolver::with_cache(assets))
+    }
+}
+
+fn render_frame_inner(
+    scene: &Scene,
+    index: u32,
+    assets: &mut AssetResolver,
+) -> Result<Frame, String> {
+    validate_frame_index(scene, index)?;
+    let mut frame = frame_initialized_to_background(scene)?;
     render_nodes(
         &scene.nodes,
         &mut frame,
