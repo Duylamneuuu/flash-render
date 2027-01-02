@@ -1,9 +1,10 @@
-//! Bounded PNG decoding, RGBA image scaling, and aspect-preserving fit math.
+//! Bounded PNG decoding, RGBA image scaling, preview downsampling, and fit math.
 //!
 //! Scaling operates on tightly packed straight RGBA8 bytes in row-major order.
-//! Nearest-neighbor sampling uses destination pixel centers. Aspect fitting
-//! centers the largest integer-sized rectangle that fits inside the target
-//! without exceeding either target axis.
+//! Nearest-neighbor sampling uses destination pixel centers. Preview
+//! downsampling uses exact area-weighted premultiplied-alpha box filtering.
+//! Aspect fitting centers the largest integer-sized rectangle that fits inside
+//! the target without exceeding either target axis.
 
 use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
 use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
@@ -656,6 +657,195 @@ pub fn scale_nearest_rgba(
         }
     }
     Ok(output)
+}
+
+/// RGBA pixels produced by bounded preview downsampling.
+///
+/// Bytes are tightly packed straight RGBA8 in row-major order and always have
+/// length `width * height * 4`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl PreviewImage {
+    /// Preview width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Preview height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Tightly packed straight RGBA8 preview bytes in row-major order.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+fn preview_dimensions(
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32), String> {
+    validate_dimensions(source_width, source_height, "source")?;
+    validate_dimensions(max_width, max_height, "preview bound")?;
+    if source_width <= max_width && source_height <= max_height {
+        return Ok((source_width, source_height));
+    }
+
+    let source_width64 = u64::from(source_width);
+    let source_height64 = u64::from(source_height);
+    let max_width64 = u64::from(max_width);
+    let max_height64 = u64::from(max_height);
+    let (width, height) = if max_width64 * source_height64 <= max_height64 * source_width64 {
+        (
+            max_width64,
+            (max_width64 * source_height64 / source_width64).max(1),
+        )
+    } else {
+        (
+            (max_height64 * source_width64 / source_height64).max(1),
+            max_height64,
+        )
+    };
+    debug_assert!(width <= max_width64);
+    debug_assert!(height <= max_height64);
+    Ok((width as u32, height as u32))
+}
+
+fn rounded_ratio_u8(sum: u128, denominator: u128) -> u8 {
+    debug_assert!(denominator > 0);
+    let rounded = (sum + denominator / 2) / denominator;
+    debug_assert!(rounded <= u128::from(u8::MAX));
+    rounded as u8
+}
+
+/// Downsample tightly packed RGBA8 pixels into a bounded aspect-preserving preview.
+///
+/// The result never upscales: when the source already fits inside
+/// `max_width` and `max_height`, its dimensions and bytes are copied unchanged.
+/// Otherwise the largest integer-sized rectangle with the source aspect ratio
+/// that fits inside those bounds is used; fractional dimensions round down,
+/// except that a valid non-empty input always produces at least one pixel on
+/// each axis. The bounds and output use the same axis and pixel-count limits
+/// as canvas frames, and allocation happens only after all dimensions and the
+/// exact source byte length are validated.
+///
+/// Filtering is exact area-weighted box filtering in premultiplied alpha. Each
+/// output pixel covers the corresponding fractional source rectangle, including
+/// partial edge coverage. Alpha is the coverage-weighted mean rounded to the
+/// nearest integer, with exact halves rounded up. Color channels are first
+/// coverage-and-alpha weighted, then unpremultiplied by the same alpha weight
+/// and rounded with the same rule. When filtering emits alpha zero, the whole
+/// output pixel is canonical transparent black `[0, 0, 0, 0]`, even when a
+/// small nonzero alpha weight rounded down to zero. Colors from fully
+/// transparent input pixels cannot bleed into transparent edges. This
+/// canonicalization applies only to actual filtering: the validated no-resize
+/// path copies input bytes exactly, including color channels whose alpha is zero.
+pub fn downsample_preview_rgba(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> Result<PreviewImage, String> {
+    let source_len = rgba_len(source_width, source_height, "source")?;
+    if source.len() != source_len {
+        return Err(format!(
+            "source byte length {} does not match expected {source_len}",
+            source.len()
+        ));
+    }
+    rgba_len(max_width, max_height, "preview bound")?;
+    let (output_width, output_height) =
+        preview_dimensions(source_width, source_height, max_width, max_height)?;
+    if output_width == source_width && output_height == source_height {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(source.len()).map_err(|err| {
+            format!(
+                "preview copy allocation failed for {} bytes: {err}",
+                source.len()
+            )
+        })?;
+        pixels.extend_from_slice(source);
+        return Ok(PreviewImage {
+            width: output_width,
+            height: output_height,
+            pixels,
+        });
+    }
+    let output_len = rgba_len(output_width, output_height, "preview output")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|err| format!("preview output allocation failed for {output_len} bytes: {err}"))?;
+    output.resize(output_len, 0);
+
+    let source_width64 = u64::from(source_width);
+    let source_height64 = u64::from(source_height);
+    let output_width64 = u64::from(output_width);
+    let output_height64 = u64::from(output_height);
+    let total_area_weight = u128::from(source_width64) * u128::from(source_height64);
+
+    for output_y in 0..output_height {
+        let y0 = u64::from(output_y) * source_height64;
+        let y1 = u64::from(output_y + 1) * source_height64;
+        let source_y_start = y0 / output_height64;
+        let source_y_end = (y1 - 1) / output_height64;
+        for output_x in 0..output_width {
+            let x0 = u64::from(output_x) * source_width64;
+            let x1 = u64::from(output_x + 1) * source_width64;
+            let source_x_start = x0 / output_width64;
+            let source_x_end = (x1 - 1) / output_width64;
+
+            let mut coverage_sum = 0u128;
+            let mut alpha_sum = 0u128;
+            let mut color_sums = [0u128; 3];
+            for source_y in source_y_start..=source_y_end {
+                let y_weight = u64::min(y1, (source_y + 1) * output_height64)
+                    - u64::max(y0, source_y * output_height64);
+                for source_x in source_x_start..=source_x_end {
+                    let x_weight = u64::min(x1, (source_x + 1) * output_width64)
+                        - u64::max(x0, source_x * output_width64);
+                    let weight = u128::from(x_weight) * u128::from(y_weight);
+                    let pixel_index = (source_y as usize * source_width as usize
+                        + source_x as usize)
+                        * BYTES_PER_PIXEL;
+                    let pixel = &source[pixel_index..pixel_index + BYTES_PER_PIXEL];
+                    let alpha_weight = weight * u128::from(pixel[3]);
+                    coverage_sum += weight;
+                    alpha_sum += alpha_weight;
+                    for channel in 0..3 {
+                        color_sums[channel] += alpha_weight * u128::from(pixel[channel]);
+                    }
+                }
+            }
+            debug_assert_eq!(coverage_sum, total_area_weight);
+
+            let output_index =
+                (output_y as usize * output_width as usize + output_x as usize) * BYTES_PER_PIXEL;
+            let alpha = rounded_ratio_u8(alpha_sum, total_area_weight);
+            output[output_index + 3] = alpha;
+            if alpha != 0 {
+                for channel in 0..3 {
+                    output[output_index + channel] =
+                        rounded_ratio_u8(color_sums[channel], alpha_sum);
+                }
+            }
+        }
+    }
+
+    Ok(PreviewImage {
+        width: output_width,
+        height: output_height,
+        pixels: output,
+    })
 }
 
 /// Compute a centered aspect-preserving fit inside a non-empty target.
