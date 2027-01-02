@@ -11,7 +11,7 @@ use crate::color;
 use crate::geometry::{AffineTransform, FloatRect, Rect};
 use crate::image::ImageAssetCache;
 use crate::motion::{self, GroupTimeTransform, RepeatRange};
-use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
+use crate::scene::{fingerprint_scene, GroupBlendMode, LayerFingerprint, Node, Scene, TextAlign};
 use crate::text::{
     glyph_bitmap, glyph_metrics, layout_text, TextAlignment, GLYPH_HEIGHT, LINE_ADVANCE,
     MAX_GLYPH_WIDTH,
@@ -846,10 +846,11 @@ fn render_nodes(
     context: &RenderContext,
     frame_index: u32,
     path_prefix: &str,
+    first_node_index: usize,
     assets: &mut AssetResolver,
 ) -> Result<(), String> {
     for (node_index, node) in nodes.iter().enumerate() {
-        let base_path = format!("{path_prefix}[{node_index}]");
+        let base_path = format!("{path_prefix}[{}]", first_node_index + node_index);
         match node {
             Node::Rect(rect_node) => {
                 let x = animated_origin(rect_node.x, rect_node.keys.get("x"), frame_index)
@@ -1048,6 +1049,7 @@ fn render_nodes(
                     &child_context,
                     child_frame,
                     &format!("{base_path}.children"),
+                    0,
                     assets,
                 )?;
 
@@ -1084,23 +1086,191 @@ fn render_nodes(
     Ok(())
 }
 
-fn render_frame_inner(
-    scene: &Scene,
-    index: u32,
-    assets: &mut AssetResolver,
-) -> Result<Frame, String> {
+fn node_is_time_independent(node: &Node) -> bool {
+    match node {
+        Node::Rect(node) => node.keys.is_empty(),
+        Node::Circle(node) => node.keys.is_empty(),
+        // Image generation and eviction are cache-lane concerns, so images are
+        // deliberately outside this raster-only reuse cache.
+        Node::Image(_) => false,
+        Node::Text(node) => node.keys.is_empty(),
+        Node::Group(node) => {
+            node.keys.is_empty()
+                && node.offset == 0
+                && node.repeat.is_none()
+                && node.children.iter().all(node_is_time_independent)
+        }
+    }
+}
+
+fn static_background_prefix_len(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .take_while(|node| node_is_time_independent(node))
+        .count()
+}
+
+fn validate_frame_index(scene: &Scene, index: u32) -> Result<(), String> {
     let clock = motion::FrameClock::new(scene.fps, scene.frames)
         .map_err(|err| format!("scene timing: {err}"))?;
     clock
         .validate_frame(index)
-        .map_err(|err| format!("frame index: {err}"))?;
+        .map_err(|err| format!("frame index: {err}"))
+}
 
+fn frame_initialized_to_background(scene: &Scene) -> Result<Frame, String> {
     let background =
         color::parse_hex(&scene.background).map_err(|err| format!("background: {err}"))?;
     let mut frame = Frame::new(scene.width, scene.height)?;
     for pixel in frame.bytes_mut().as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&background);
     }
+    Ok(frame)
+}
+
+fn copy_frame_checked(frame: &Frame) -> Result<Frame, String> {
+    let mut copy = Frame::new(frame.width(), frame.height())?;
+    copy.bytes_mut().copy_from_slice(frame.bytes());
+    Ok(copy)
+}
+
+fn render_static_background(scene: &Scene, static_layers: usize) -> Result<Frame, String> {
+    validate_frame_index(scene, 0)?;
+    let mut frame = frame_initialized_to_background(scene)?;
+    render_nodes(
+        &scene.nodes[..static_layers],
+        &mut frame,
+        0,
+        0,
+        &RenderContext::root(),
+        0,
+        "nodes",
+        0,
+        &mut AssetResolver::without_assets(),
+    )?;
+    Ok(frame)
+}
+
+/// Reusable rasterization of the time-independent root-layer prefix.
+///
+/// The cache is deliberately conservative: only root layers before the first
+/// keyframed, delayed, repeated or otherwise time-dependent layer are reused.
+/// This keeps reuse correct when moving foreground nodes overlap the static
+/// background, because every suffix layer is rasterized again over an exact
+/// copy of the cached pixels for each frame. Nested groups are reusable only
+/// when their complete subtree is time-independent. Image nodes are treated as
+/// time-dependent for this cache: their generation and eviction semantics are
+/// owned by the image/cache lanes, so this raster cache does not snapshot or
+/// retain decoded assets.
+///
+/// Scene settings and the fingerprint of the cached prefix are checked before
+/// every reused render. Edits to later dynamic layers do not invalidate the
+/// cache; edits, removals or insertions affecting the prefix return an error
+/// rather than emitting stale pixels.
+pub struct StaticBackgroundRenderer {
+    static_layers: usize,
+    settings: u64,
+    layer_identity: Vec<LayerFingerprint>,
+    background: Frame,
+}
+
+impl StaticBackgroundRenderer {
+    /// Build a reuse cache for a scene.
+    pub fn new(scene: &Scene) -> Result<Self, String> {
+        let static_layers = static_background_prefix_len(&scene.nodes);
+        let background = render_static_background(scene, static_layers)?;
+        let fingerprint = fingerprint_scene(scene);
+        Ok(StaticBackgroundRenderer {
+            static_layers,
+            settings: fingerprint.settings(),
+            layer_identity: fingerprint.layers()[..static_layers].to_vec(),
+            background,
+        })
+    }
+
+    /// Number of bottom root layers whose rasterized pixels are reused.
+    pub fn reused_layer_count(&self) -> usize {
+        self.static_layers
+    }
+
+    fn validate_scene_identity(&self, scene: &Scene) -> Result<(), String> {
+        let fingerprint = fingerprint_scene(scene);
+        if fingerprint.settings() != self.settings {
+            return Err("static background reuse: scene settings changed".to_string());
+        }
+        if fingerprint.layers().len() < self.static_layers
+            || fingerprint.layers()[..self.static_layers] != self.layer_identity
+        {
+            return Err("static background reuse: cached layer prefix changed".to_string());
+        }
+        Ok(())
+    }
+
+    fn render_inner(
+        &self,
+        scene: &Scene,
+        index: u32,
+        external_assets: Option<&mut ImageAssetCache>,
+    ) -> Result<Frame, String> {
+        validate_frame_index(scene, index)?;
+        self.validate_scene_identity(scene)?;
+        let mut frame = copy_frame_checked(&self.background)
+            .map_err(|err| format!("static background reuse copy: {err}"))?;
+        let suffix = &scene.nodes[self.static_layers..];
+        let static_layers = self.static_layers;
+        if let Some(cache) = external_assets {
+            render_nodes(
+                suffix,
+                &mut frame,
+                0,
+                0,
+                &RenderContext::root(),
+                index,
+                "nodes",
+                static_layers,
+                &mut AssetResolver::with_cache(cache),
+            )?;
+        } else {
+            render_nodes(
+                suffix,
+                &mut frame,
+                0,
+                0,
+                &RenderContext::root(),
+                index,
+                "nodes",
+                static_layers,
+                &mut AssetResolver::without_assets(),
+            )?;
+        }
+        Ok(frame)
+    }
+
+    /// Render one frame using cached static background pixels. Dynamic suffix
+    /// image nodes require [`Self::render_frame_with_assets`].
+    pub fn render_frame(&self, scene: &Scene, index: u32) -> Result<Frame, String> {
+        self.render_inner(scene, index, None)
+    }
+
+    /// Render one frame using cached static background pixels and asset input
+    /// for dynamic suffix image nodes.
+    pub fn render_frame_with_assets(
+        &self,
+        scene: &Scene,
+        index: u32,
+        assets: &mut ImageAssetCache,
+    ) -> Result<Frame, String> {
+        self.render_inner(scene, index, Some(assets))
+    }
+}
+
+fn render_frame_inner(
+    scene: &Scene,
+    index: u32,
+    assets: &mut AssetResolver,
+) -> Result<Frame, String> {
+    validate_frame_index(scene, index)?;
+    let mut frame = frame_initialized_to_background(scene)?;
     render_nodes(
         &scene.nodes,
         &mut frame,
@@ -1109,6 +1279,7 @@ fn render_frame_inner(
         &RenderContext::root(),
         index,
         "nodes",
+        0,
         assets,
     )?;
     Ok(frame)
