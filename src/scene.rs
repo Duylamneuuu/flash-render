@@ -5,6 +5,8 @@
 //! stable field-path errors for validation failures instead of depending on
 //! input line numbers.
 
+use crate::canvas::{MAX_AXIS, MAX_PIXELS};
+use crate::color::parse_hex;
 use std::collections::{BTreeMap, HashSet};
 
 /// Keyframes for one numeric property as `(frame, value)` pairs.
@@ -469,6 +471,12 @@ fn finite(value: f64, path: &str) -> Result<f64, String> {
     }
 }
 
+fn validate_color(value: &str, path: &str) -> Result<(), String> {
+    parse_hex(value)
+        .map(|_| ())
+        .map_err(|err| format!("{path}: malformed color: {err}"))
+}
+
 fn parse_keyframes(
     value: &JsonValue,
     frames: u32,
@@ -530,12 +538,12 @@ fn parse_keyframes(
 /// Parse and validate a v1 scene JSON document.
 ///
 /// Validation rejects positional arrays, unknown fields, unsupported versions,
-/// zero scene dimensions or frame counts, fps outside `1..=240`, unknown node
-/// kinds with their field path, duplicate IDs, negative rectangle dimensions,
-/// non-finite numeric values, unsupported animated properties, empty or
-/// unordered keyframe tracks, and keyframes outside the scene frame range.
-/// Colors are retained as strings; color syntax validation belongs to a later
-/// scene-limits card.
+/// zero or oversized scene dimensions, zero frame counts, fps outside
+/// `1..=240`, malformed hex colors, unknown node kinds with their field path,
+/// duplicate IDs, negative rectangle dimensions, non-finite numeric values,
+/// unsupported animated properties, empty or unordered keyframe tracks, and
+/// keyframes outside the scene frame range. Colors are retained as strings
+/// after validating the `#RRGGBB` or `#RRGGBBAA` representation.
 pub fn parse(input: &str) -> Result<Scene, String> {
     let value = parse_json(input).map_err(|err| format!("scene json: {err}"))?;
     let root = object_at(&value, "")?;
@@ -571,6 +579,23 @@ pub fn parse(input: &str) -> Result<Scene, String> {
     if height == 0 {
         return Err("height: scene height must be greater than zero".to_string());
     }
+    if width > MAX_AXIS {
+        return Err(format!(
+            "width: scene width {width} exceeds maximum {MAX_AXIS}"
+        ));
+    }
+    if height > MAX_AXIS {
+        return Err(format!(
+            "height: scene height {height} exceeds maximum {MAX_AXIS}"
+        ));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS {
+        return Err(format!(
+            "width,height: scene pixels {pixels} exceeds maximum {MAX_PIXELS}"
+        ));
+    }
+    validate_color(&background, "background")?;
     if !(1..=240).contains(&fps) {
         return Err(format!("fps: expected 1..=240, got {fps}"));
     }
@@ -617,6 +642,7 @@ pub fn parse(input: &str) -> Result<Scene, String> {
             return Err(format!("{path}.height: height must be non-negative"));
         }
         let fill = string_at(node_object, "fill", &path)?;
+        validate_color(&fill, &format!("{path}.fill"))?;
         let keys = match node_object.get("keys") {
             Some(value) => parse_keyframes(value, frames, &path)?,
             None => BTreeMap::new(),
