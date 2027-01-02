@@ -5,7 +5,7 @@
 //! invocation errors and correspond to process exit status 2 when the binary
 //! wires this module in.
 
-use crate::{bootstrap, encode, inspect, raster, scene};
+use crate::{bootstrap, encode, image::ImageAssetCache, inspect, raster, scene};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -22,14 +22,16 @@ pub const INVALID_ARGUMENTS_EXIT_CODE: u8 = 2;
 pub const HELP_TEXT: &str = "flash — CPU motion graphics renderer\n\
 \n\
 Usage:\n\
-  flash render <scene> -o <file>\n\
-  flash frame <scene> --at <index> -o <file>\n\
-  flash inspect <scene> [--json]\n\
+  flash render <scene> [-o <file.mp4>] [--png-sequence <dir>] [--asset-root <dir>]\n\
+  flash frame <scene> --at <index> -o <file> [--asset-root <dir>]\n\
+  flash inspect <scene> [--json] [--asset-root <dir>]\n\
 \n\
 Options:\n\
-  -o, --output <file>  Output file for render or frame.\n\
+  -o, --output <file>  Output file for render video or frame image.\n\
       --at <index>     Zero-based frame index for frame.\n\
       --json           Emit machine-readable inspect JSON.\n\
+      --png-sequence <dir>  Export every rendered frame as a PNG sequence.\n\
+      --asset-root <dir>    Root for project-relative image assets (default: scene directory).\n\
   -h, --help           Show this help.\n";
 
 /// A successfully parsed invocation, or a request to print help.
@@ -57,8 +59,12 @@ pub enum Command {
 pub struct RenderArgs {
     /// Scene JSON path.
     pub scene: PathBuf,
-    /// Output video path.
-    pub output: PathBuf,
+    /// Optional output video path.
+    pub output: Option<PathBuf>,
+    /// Optional final PNG sequence directory.
+    pub png_sequence: Option<PathBuf>,
+    /// Optional explicit project asset root.
+    pub asset_root: Option<PathBuf>,
 }
 
 /// Arguments for `flash frame SCENE --at INDEX -o FILE`.
@@ -70,6 +76,8 @@ pub struct FrameArgs {
     pub at: u32,
     /// Output image path.
     pub output: PathBuf,
+    /// Optional explicit project asset root.
+    pub asset_root: Option<PathBuf>,
 }
 
 /// Arguments for `flash inspect SCENE [--json]`.
@@ -79,6 +87,8 @@ pub struct InspectArgs {
     pub scene: PathBuf,
     /// Whether machine-readable JSON output was requested.
     pub json: bool,
+    /// Optional explicit project asset root.
+    pub asset_root: Option<PathBuf>,
 }
 
 /// An invalid command-line invocation.
@@ -165,11 +175,16 @@ fn parse_render(args: &[String]) -> Result<Option<RenderArgs>, ParseError> {
     let Some(parsed) = parse_render_like(args, "render", false)? else {
         return Ok(None);
     };
+    if parsed.output.is_none() && parsed.png_sequence.is_none() {
+        return Err(ParseError::new(
+            "error: render command requires -o <file> or --png-sequence <dir>",
+        ));
+    }
     Ok(Some(RenderArgs {
         scene: parsed.scene,
-        output: parsed
-            .output
-            .ok_or_else(|| ParseError::new("error: render command requires -o <file>"))?,
+        output: parsed.output,
+        png_sequence: parsed.png_sequence,
+        asset_root: parsed.asset_root,
     }))
 }
 
@@ -185,6 +200,7 @@ fn parse_frame(args: &[String]) -> Result<Option<FrameArgs>, ParseError> {
         output: parsed
             .output
             .ok_or_else(|| ParseError::new("error: frame command requires -o <file>"))?,
+        asset_root: parsed.asset_root,
     }))
 }
 
@@ -192,6 +208,8 @@ struct RenderLike {
     scene: PathBuf,
     at: Option<u32>,
     output: Option<PathBuf>,
+    png_sequence: Option<PathBuf>,
+    asset_root: Option<PathBuf>,
 }
 
 fn parse_render_like(
@@ -202,6 +220,8 @@ fn parse_render_like(
     let mut scene: Option<PathBuf> = None;
     let mut at: Option<u32> = None;
     let mut output: Option<PathBuf> = None;
+    let mut png_sequence: Option<PathBuf> = None;
+    let mut asset_root: Option<PathBuf> = None;
     let mut positional_only = false;
     let mut index = 0;
 
@@ -254,6 +274,56 @@ fn parse_render_like(
                 ));
             }
             output = Some(parse_output_path(&argument[9..], command)?);
+        } else if !positional_only && argument == "--png-sequence" {
+            if command != "render" {
+                return Err(unknown_flag(command, argument));
+            }
+            if png_sequence.is_some() {
+                return Err(ParseError::new(
+                    "error: --png-sequence provided more than once",
+                ));
+            }
+            index += 1;
+            let value = args.get(index).ok_or_else(|| {
+                ParseError::new("error: --png-sequence requires an output directory")
+            })?;
+            if value == "--" || value.starts_with('-') {
+                return Err(ParseError::new(
+                    "error: --png-sequence requires an output directory",
+                ));
+            }
+            png_sequence = Some(parse_output_path(value, command)?);
+        } else if !positional_only && argument.starts_with("--png-sequence=") {
+            if command != "render" {
+                return Err(unknown_flag(command, "--png-sequence"));
+            }
+            if png_sequence.is_some() {
+                return Err(ParseError::new(
+                    "error: --png-sequence provided more than once",
+                ));
+            }
+            png_sequence = Some(parse_output_path(&argument[15..], command)?);
+        } else if !positional_only && argument == "--asset-root" {
+            if asset_root.is_some() {
+                return Err(ParseError::new(
+                    "error: --asset-root provided more than once",
+                ));
+            }
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| ParseError::new("error: --asset-root requires a directory"))?;
+            if value == "--" || value.starts_with('-') {
+                return Err(ParseError::new("error: --asset-root requires a directory"));
+            }
+            asset_root = Some(parse_output_path(value, command)?);
+        } else if !positional_only && argument.starts_with("--asset-root=") {
+            if asset_root.is_some() {
+                return Err(ParseError::new(
+                    "error: --asset-root provided more than once",
+                ));
+            }
+            asset_root = Some(parse_output_path(&argument[13..], command)?);
         } else if !positional_only && argument.starts_with('-') {
             return Err(unknown_flag(command, argument));
         } else if scene.is_none() {
@@ -268,16 +338,24 @@ fn parse_render_like(
 
     let scene = scene
         .ok_or_else(|| ParseError::new(format!("error: {command} command requires <scene>")))?;
-    Ok(Some(RenderLike { scene, at, output }))
+    Ok(Some(RenderLike {
+        scene,
+        at,
+        output,
+        png_sequence,
+        asset_root,
+    }))
 }
 
 fn parse_inspect(args: &[String]) -> Result<Option<InspectArgs>, ParseError> {
     let mut scene: Option<PathBuf> = None;
     let mut json = false;
+    let mut asset_root: Option<PathBuf> = None;
     let mut positional_only = false;
+    let mut index = 0;
 
-    for argument in args {
-        let argument = argument.as_str();
+    while index < args.len() {
+        let argument = args[index].as_str();
         if !positional_only && (argument == "-h" || argument == "--help") {
             return Ok(None);
         } else if !positional_only && argument == "--" {
@@ -287,6 +365,27 @@ fn parse_inspect(args: &[String]) -> Result<Option<InspectArgs>, ParseError> {
                 return Err(ParseError::new("error: --json provided more than once"));
             }
             json = true;
+        } else if !positional_only && argument == "--asset-root" {
+            if asset_root.is_some() {
+                return Err(ParseError::new(
+                    "error: --asset-root provided more than once",
+                ));
+            }
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| ParseError::new("error: --asset-root requires a directory"))?;
+            if value == "--" || value.starts_with('-') {
+                return Err(ParseError::new("error: --asset-root requires a directory"));
+            }
+            asset_root = Some(parse_output_path(value, "inspect")?);
+        } else if !positional_only && argument.starts_with("--asset-root=") {
+            if asset_root.is_some() {
+                return Err(ParseError::new(
+                    "error: --asset-root provided more than once",
+                ));
+            }
+            asset_root = Some(parse_output_path(&argument[13..], "inspect")?);
         } else if !positional_only && argument.starts_with('-') {
             return Err(unknown_flag("inspect", argument));
         } else if scene.is_none() {
@@ -296,11 +395,13 @@ fn parse_inspect(args: &[String]) -> Result<Option<InspectArgs>, ParseError> {
                 "error: unexpected argument '{argument}' for inspect command"
             )));
         }
+        index += 1;
     }
 
     Ok(Some(InspectArgs {
         scene: scene.ok_or_else(|| ParseError::new("error: inspect command requires <scene>"))?,
         json,
+        asset_root,
     }))
 }
 
@@ -438,6 +539,39 @@ fn parse_scene_input(input: &str) -> Result<scene::Scene, RunFailure> {
     scene::parse(input).map_err(|error| invalid(format!("error: invalid scene: {error}")))
 }
 
+fn asset_cache(
+    scene_path: &Path,
+    explicit: Option<&PathBuf>,
+) -> Result<ImageAssetCache, RunFailure> {
+    let default_root;
+    let root = match explicit {
+        Some(root) => root.as_path(),
+        None => {
+            default_root = scene_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            default_root.as_path()
+        }
+    };
+    ImageAssetCache::new(root).map_err(|error| {
+        invalid(format!(
+            "error: invalid asset root {}: {error}",
+            root.display()
+        ))
+    })
+}
+
+fn render_document_frame(
+    document: &scene::Scene,
+    index: u32,
+    assets: &mut ImageAssetCache,
+) -> Result<crate::canvas::Frame, RunFailure> {
+    raster::render_frame_with_assets(document, index, assets)
+        .map_err(|error| runtime(format!("error: failed to render frame {index}: {error}")))
+}
+
 fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
@@ -448,12 +582,8 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
         )));
     }
     encode::validate_png_path(&args.output).map_err(|error| invalid(format!("error: {error}")))?;
-    let frame = raster::render_frame(&document, args.at).map_err(|error| {
-        runtime(format!(
-            "error: failed to render frame {}: {error}",
-            args.at
-        ))
-    })?;
+    let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
+    let frame = render_document_frame(&document, args.at, &mut assets)?;
     write_png_frame(&frame, &args.output).map_err(|error| {
         runtime(format!(
             "error: failed to write png {}: {error}",
@@ -465,57 +595,158 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
 fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
-    validate_mp4_output_path(&args.output)?;
-    let export =
-        encode::RawVideoExport::new(document.width, document.height, document.fps, &args.output)
-            .map_err(|error| invalid(format!("error: {error}")))?;
-    let mut encoder = encode::FFmpegEncoder::spawn(export)
+    if let Some(output) = args.output.as_ref() {
+        validate_mp4_output_path(output)?;
+    }
+    let export = args
+        .output
+        .as_ref()
+        .map(|output| {
+            encode::RawVideoExport::new(document.width, document.height, document.fps, output)
+                .map_err(|error| invalid(format!("error: {error}")))
+        })
+        .transpose()?;
+    let mut sequence = args
+        .png_sequence
+        .as_ref()
+        .map(|path| png_sequence_export(&document, path, args.output.as_ref()))
+        .transpose()?;
+    let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
+    let mut encoder = export
+        .map(encode::FFmpegEncoder::spawn)
+        .transpose()
         .map_err(|error| runtime(format!("error: failed to start ffmpeg: {error}")))?;
     for index in 0..document.frames {
-        let frame = raster::render_frame(&document, index)
-            .map_err(|error| runtime(format!("error: failed to render frame {index}: {error}")))?;
-        encoder
-            .write_frame(frame.bytes())
-            .map_err(|error| runtime(format!("error: failed to stream frame {index}: {error}")))?;
+        let frame = render_document_frame(&document, index, &mut assets)?;
+        if let Some(encoder) = encoder.as_mut() {
+            encoder.write_frame(frame.bytes()).map_err(|error| {
+                runtime(format!("error: failed to stream frame {index}: {error}"))
+            })?;
+        }
+        if let Some(sequence) = sequence.as_mut() {
+            sequence.write_frame(frame.bytes()).map_err(|error| {
+                runtime(format!(
+                    "error: failed to write png sequence frame {index}: {error}"
+                ))
+            })?;
+        }
     }
-    encoder
-        .finish()
-        .map_err(|error| runtime(format!("error: ffmpeg export failed: {error}")))?;
-    encode::verify_playable_video(
-        &args.output,
-        document.width,
-        document.height,
-        document.fps,
-        document.frames,
-    )
-    .map_err(|error| {
-        runtime(format!(
-            "error: exported video {} is not playable as expected: {error}",
-            args.output.display()
+    if let Some(encoder) = encoder {
+        encoder
+            .finish()
+            .map_err(|error| runtime(format!("error: ffmpeg export failed: {error}")))?;
+    }
+    if let Some(output) = args.output.as_ref() {
+        encode::verify_playable_video(
+            output,
+            document.width,
+            document.height,
+            document.fps,
+            document.frames,
+        )
+        .map_err(|error| {
+            runtime(format!(
+                "error: exported video {} is not playable as expected: {error}",
+                output.display()
+            ))
+        })?;
+    }
+    if let Some(sequence) = sequence {
+        sequence
+            .finish()
+            .map_err(|error| runtime(format!("error: png sequence export failed: {error}")))?;
+    }
+    Ok(())
+}
+
+fn canonical_output_key(path: &Path) -> Option<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name()?;
+    Some(parent.canonicalize().ok()?.join(name))
+}
+
+fn png_sequence_export(
+    document: &scene::Scene,
+    path: &Path,
+    video_output: Option<&PathBuf>,
+) -> Result<encode::PngSequenceExport, RunFailure> {
+    let name = path.file_name().ok_or_else(|| {
+        invalid(format!(
+            "error: png sequence output {} must include a directory name",
+            path.display()
         ))
     })?;
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let final_path = parent.join(name);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return Err(invalid(format!(
+            "error: png sequence output {} already exists; refusing to overwrite",
+            final_path.display()
+        )));
+    }
+    if let Some(video_output) = video_output {
+        let same_lexical_path =
+            video_output.as_path() == path || video_output.as_path() == final_path;
+        let same_canonical_parent = canonical_output_key(video_output)
+            .is_some_and(|video_key| Some(video_key) == canonical_output_key(&final_path));
+        if same_lexical_path || same_canonical_parent {
+            return Err(invalid(
+                "error: png sequence output must be different from the video output",
+            ));
+        }
+    }
+    encode::PngSequenceExport::new(
+        document.width,
+        document.height,
+        parent,
+        name.to_string_lossy(),
+    )
+    .map_err(|error| invalid(format!("error: {error}")))
 }
 
 fn run_inspect(args: InspectArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
-    let inspection = inspect::inspect_scene(&input);
+    let root = match args.asset_root.as_ref() {
+        Some(root) => root.clone(),
+        None => args
+            .scene
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    };
+    let inspection = inspect::inspect_scene_in_project(&input, &root).map_err(|error| {
+        invalid(format!(
+            "error: invalid asset root {}: {error}",
+            root.display()
+        ))
+    })?;
     if args.json {
         println!("{}", inspection.to_json());
-    } else if inspection.valid() {
+    }
+    let blocking = inspection
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.severity().blocks_output());
+    if !args.json && inspection.valid() && blocking.is_none() {
         println!(
             "scene valid: predicted_frames={}",
             inspection.predicted_frames().unwrap_or(0)
         );
     }
-    if inspection.valid() {
+    if inspection.valid() && blocking.is_none() {
         Ok(())
     } else if args.json {
         Err(RunFailure::SilentInvalid)
     } else {
-        let diagnostic = inspection
-            .diagnostics()
-            .first()
+        let diagnostic = blocking
+            .or_else(|| inspection.diagnostics().first())
             .expect("invalid inspections always carry one diagnostic");
         Err(invalid(format!(
             "error: {}: {}",

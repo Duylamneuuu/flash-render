@@ -4,14 +4,16 @@ use std::path::PathBuf;
 const EXPECTED_HELP: &str = "flash — CPU motion graphics renderer\n\
 \n\
 Usage:\n\
-  flash render <scene> -o <file>\n\
-  flash frame <scene> --at <index> -o <file>\n\
-  flash inspect <scene> [--json]\n\
+  flash render <scene> [-o <file.mp4>] [--png-sequence <dir>] [--asset-root <dir>]\n\
+  flash frame <scene> --at <index> -o <file> [--asset-root <dir>]\n\
+  flash inspect <scene> [--json] [--asset-root <dir>]\n\
 \n\
 Options:\n\
-  -o, --output <file>  Output file for render or frame.\n\
+  -o, --output <file>  Output file for render video or frame image.\n\
       --at <index>     Zero-based frame index for frame.\n\
       --json           Emit machine-readable inspect JSON.\n\
+      --png-sequence <dir>  Export every rendered frame as a PNG sequence.\n\
+      --asset-root <dir>    Root for project-relative image assets (default: scene directory).\n\
   -h, --help           Show this help.\n";
 
 fn error(args: &[&str]) -> String {
@@ -36,7 +38,9 @@ fn parses_render_frame_and_inspect_target_commands() {
         parse(["render", "scene with spaces.json", "-o", "out file.mp4"]).unwrap(),
         ParsedInvocation::Command(Command::Render(RenderArgs {
             scene: PathBuf::from("scene with spaces.json"),
-            output: PathBuf::from("out file.mp4"),
+            output: Some(PathBuf::from("out file.mp4")),
+            png_sequence: None,
+            asset_root: None,
         }))
     );
     assert_eq!(
@@ -45,6 +49,7 @@ fn parses_render_frame_and_inspect_target_commands() {
             scene: PathBuf::from("scene.json"),
             at: 23,
             output: PathBuf::from("frame.png"),
+            asset_root: None,
         }))
     );
     assert_eq!(
@@ -52,6 +57,7 @@ fn parses_render_frame_and_inspect_target_commands() {
         ParsedInvocation::Command(Command::Inspect(InspectArgs {
             scene: PathBuf::from("scene.json"),
             json: true,
+            asset_root: None,
         }))
     );
     assert_eq!(
@@ -59,6 +65,7 @@ fn parses_render_frame_and_inspect_target_commands() {
         ParsedInvocation::Command(Command::Inspect(InspectArgs {
             scene: PathBuf::from("scene.json"),
             json: false,
+            asset_root: None,
         }))
     );
 }
@@ -108,6 +115,7 @@ fn frame_index_boundary_values_are_checked_before_work_starts() {
             scene: PathBuf::from("scene.json"),
             at: u32::MAX,
             output: PathBuf::from("frame.png"),
+            asset_root: None,
         }))
     );
     assert_eq!(
@@ -134,7 +142,7 @@ fn missing_and_duplicate_required_options_are_rejected() {
     );
     assert_eq!(
         error(&["render", "scene.json"]),
-        "error: render command requires -o <file>"
+        "error: render command requires -o <file> or --png-sequence <dir>"
     );
     assert_eq!(
         error(&[
@@ -172,13 +180,16 @@ fn help_like_paths_after_end_of_options_are_literal() {
         ParsedInvocation::Command(Command::Inspect(InspectArgs {
             scene: PathBuf::from("--help"),
             json: false,
+            asset_root: None,
         }))
     );
     assert_eq!(
         parse(["render", "scene.json", "--output=--help"]).unwrap(),
         ParsedInvocation::Command(Command::Render(RenderArgs {
             scene: PathBuf::from("scene.json"),
-            output: PathBuf::from("--help"),
+            output: Some(PathBuf::from("--help")),
+            png_sequence: None,
+            asset_root: None,
         }))
     );
     assert_eq!(
@@ -220,5 +231,109 @@ fn empty_scene_and_output_paths_are_rejected() {
     assert_eq!(
         error(&["frame", "scene.json", "--at", "0", "--output="]),
         "error: frame command requires a non-empty output file"
+    );
+}
+
+#[test]
+fn parses_png_sequence_and_asset_root_options() {
+    assert_eq!(
+        parse([
+            "render",
+            "scene.json",
+            "-o",
+            "out.mp4",
+            "--png-sequence",
+            "sequence output",
+            "--asset-root",
+            "project root"
+        ])
+        .unwrap(),
+        ParsedInvocation::Command(Command::Render(RenderArgs {
+            scene: PathBuf::from("scene.json"),
+            output: Some(PathBuf::from("out.mp4")),
+            png_sequence: Some(PathBuf::from("sequence output")),
+            asset_root: Some(PathBuf::from("project root")),
+        }))
+    );
+    assert_eq!(
+        parse([
+            "frame",
+            "scene.json",
+            "--at",
+            "0",
+            "-o",
+            "frame.png",
+            "--asset-root=project root"
+        ])
+        .unwrap(),
+        ParsedInvocation::Command(Command::Frame(FrameArgs {
+            scene: PathBuf::from("scene.json"),
+            at: 0,
+            output: PathBuf::from("frame.png"),
+            asset_root: Some(PathBuf::from("project root")),
+        }))
+    );
+    assert_eq!(
+        parse([
+            "inspect",
+            "scene.json",
+            "--json",
+            "--asset-root=project root"
+        ])
+        .unwrap(),
+        ParsedInvocation::Command(Command::Inspect(InspectArgs {
+            scene: PathBuf::from("scene.json"),
+            json: true,
+            asset_root: Some(PathBuf::from("project root")),
+        }))
+    );
+}
+
+#[test]
+fn sequence_and_asset_root_option_boundaries_are_rejected() {
+    assert_eq!(
+        error(&[
+            "render",
+            "scene.json",
+            "-o",
+            "out.mp4",
+            "--png-sequence",
+            "one",
+            "--png-sequence=two"
+        ]),
+        "error: --png-sequence provided more than once"
+    );
+    assert_eq!(
+        error(&[
+            "render",
+            "scene.json",
+            "-o",
+            "out.mp4",
+            "--asset-root",
+            "one",
+            "--asset-root=two"
+        ]),
+        "error: --asset-root provided more than once"
+    );
+    assert_eq!(
+        error(&["render", "scene.json", "-o", "out.mp4", "--png-sequence"]),
+        "error: --png-sequence requires an output directory"
+    );
+    assert_eq!(
+        error(&["inspect", "scene.json", "--asset-root"]),
+        "error: --asset-root requires a directory"
+    );
+    assert_eq!(
+        error(&[
+            "frame",
+            "scene.json",
+            "--at",
+            "0",
+            "-o",
+            "frame.png",
+            "--png-sequence",
+            "frames"
+        ]),
+        "error: unknown flag '--png-sequence' for frame command"
     );
 }
