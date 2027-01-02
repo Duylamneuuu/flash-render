@@ -135,3 +135,95 @@ fn positive_group_delay_determines_first_active_missing_asset_frame() {
     assert_eq!(diagnostic.frame(), Some(5));
     let _ = fs::remove_dir_all(root);
 }
+
+fn scene_with_frames(frames: u32, nodes: &str) -> String {
+    format!(
+        r##"{{
+          "version": 1, "width": 10, "height": 10, "fps": 24, "frames": {frames},
+          "background": "#0E1420",
+          "nodes": [{nodes}]
+        }}"##
+    )
+}
+
+#[test]
+fn fractional_rect_uses_raster_floor_snapping_at_canvas_edge() {
+    let input = scene(
+        r##"{"id":"fractional","kind":"rect","x":6.25,"y":0,"width":4,"height":4,"fill":"#FFFFFF"}"##,
+    );
+    let inspection = inspect_scene(&input);
+    assert!(
+        inspection
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code() != codes::CLIPPED_CONTENT),
+        "{:?}",
+        inspection.diagnostics()
+    );
+}
+
+#[test]
+fn long_nested_delayed_repeat_reports_missing_asset_when_first_active() {
+    let input = scene_with_frames(
+        1101,
+        r##"{"id":"outer","kind":"group","x":0,"y":0,"width":10,"height":10,"offset":20,
+              "repeat":{"start":0,"end":10},"children":[
+              {"id":"inner","kind":"group","x":0,"y":0,"width":10,"height":10,"offset":5,"children":[
+                {"id":"sprite","kind":"image","x":1,"y":1,"width":4,"height":4,"source":"assets/missing.png"}
+              ]}
+            ]}"##,
+    );
+    let root = project_root("long-nested-missing");
+    let inspection = inspect_scene_in_project(&input, &root).unwrap();
+    let diagnostic = inspection
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::MISSING_ASSET)
+        .expect("missing asset diagnostic");
+    assert_eq!(diagnostic.frame(), Some(25));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn long_nested_delayed_repeat_reports_clipping_when_first_active() {
+    let input = scene_with_frames(
+        1101,
+        r##"{"id":"outer","kind":"group","x":0,"y":0,"width":10,"height":10,"offset":20,
+              "repeat":{"start":0,"end":10},"children":[
+              {"id":"inner","kind":"group","x":0,"y":0,"width":10,"height":10,"offset":5,"children":[
+                {"id":"crop","kind":"rect","x":8,"y":2,"width":4,"height":4,"fill":"#FFFFFF"}
+              ]}
+            ]}"##,
+    );
+    let inspection = inspect_scene(&input);
+    let diagnostic = inspection
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::CLIPPED_CONTENT)
+        .expect("clipped diagnostic");
+    assert_eq!(diagnostic.frame(), Some(25));
+}
+
+#[test]
+fn dense_baked_animation_scales_without_quadratic_track_validation() {
+    let keys = (0..1500)
+        .map(|frame| format!("[{frame},{}]", frame as f64 / 100.0))
+        .collect::<Vec<_>>()
+        .join(",");
+    let input = scene_with_frames(
+        1500,
+        &format!(
+            r##"{{"id":"dense","kind":"rect","x":0,"y":0,"width":4,"height":4,"fill":"#FFFFFF",
+                 "keys":{{"x":[{keys}]}}}}"##
+        ),
+    );
+    let inspection = inspect_scene(&input);
+    assert!(
+        inspection
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == codes::CLIPPED_CONTENT),
+        "{:?}",
+        inspection.diagnostics()
+    );
+}

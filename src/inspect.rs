@@ -8,7 +8,7 @@
 
 use crate::geometry::{FloatRect, GroupTransformContext};
 use crate::image::ImageAssetCache;
-use crate::motion::{sample, GroupTimeTransform, RepeatRange};
+use crate::motion::{GroupTimeTransform, RepeatRange};
 use crate::scene::{Node, Scene, TextAlign};
 use crate::text::{layout_text, TextAlignment};
 use std::collections::HashSet;
@@ -266,6 +266,92 @@ impl SceneInspection {
 /// collected from keyframes and group timing boundaries so analysis stays bounded.
 const EXHAUSTIVE_FRAME_LIMIT: u32 = 1024;
 
+fn interpolate_f64(start_value: f64, end_value: f64, span: u32, elapsed: u32) -> f64 {
+    let weighted = start_value * f64::from(span - elapsed) + end_value * f64::from(elapsed);
+    if weighted.is_finite() {
+        let result = weighted / f64::from(span);
+        if result.is_finite() {
+            return result;
+        }
+    }
+    let t = f64::from(elapsed) / f64::from(span);
+    start_value * (1.0 - t) + end_value * t
+}
+
+fn integer_coordinate(value: f64) -> Option<i32> {
+    if value.fract() == 0.0 && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX) {
+        Some(value as i32)
+    } else {
+        None
+    }
+}
+
+/// Sample a scene-validated track without repeating validation. Scene parsing
+/// already guarantees strictly increasing frames and finite values, so lookup
+/// can use binary search even for dense baked animation.
+fn sample_validated(keys: &[(u32, f64)], frame: u32) -> f64 {
+    if frame <= keys[0].0 {
+        return keys[0].1;
+    }
+    if frame >= keys[keys.len() - 1].0 {
+        return keys[keys.len() - 1].1;
+    }
+    let next = keys.partition_point(|(key_frame, _)| *key_frame <= frame);
+    if keys[next - 1].0 == frame {
+        return keys[next - 1].1;
+    }
+    let (start_frame, start_value) = keys[next - 1];
+    let (end_frame, end_value) = keys[next];
+    interpolate_f64(
+        start_value,
+        end_value,
+        end_frame - start_frame,
+        frame - start_frame,
+    )
+}
+
+fn snap_origin_value(value: f64) -> Option<i32> {
+    let floored = value.floor();
+    if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&floored) {
+        Some(floored as i32)
+    } else {
+        None
+    }
+}
+
+/// Snap an animated rectangle origin using the renderer's round-down rule.
+/// Integer endpoint interpolation is exact so a mathematically integral sample
+/// does not drift across a pixel boundary through f64 rounding.
+fn snap_origin_validated(keys: &[(u32, f64)], frame: u32) -> Option<i32> {
+    if frame <= keys[0].0 {
+        return snap_origin_value(keys[0].1);
+    }
+    if frame >= keys[keys.len() - 1].0 {
+        return snap_origin_value(keys[keys.len() - 1].1);
+    }
+    let next = keys.partition_point(|(key_frame, _)| *key_frame <= frame);
+    if keys[next - 1].0 == frame {
+        return snap_origin_value(keys[next - 1].1);
+    }
+    let (start_frame, start_value) = keys[next - 1];
+    let (end_frame, end_value) = keys[next];
+    if let (Some(start), Some(end)) = (
+        integer_coordinate(start_value),
+        integer_coordinate(end_value),
+    ) {
+        let span = i128::from(end_frame - start_frame);
+        let elapsed = i128::from(frame - start_frame);
+        let start = i128::from(start);
+        let delta = i128::from(end) - start;
+        let floored = (start * span + delta * elapsed).div_euclid(span);
+        if floored >= i128::from(i32::MIN) && floored <= i128::from(i32::MAX) {
+            return Some(floored as i32);
+        }
+        return None;
+    }
+    snap_origin_value(sample_validated(keys, frame))
+}
+
 fn animated_value(
     keys: &std::collections::BTreeMap<String, crate::scene::Keyframes>,
     property: &str,
@@ -273,40 +359,124 @@ fn animated_value(
     frame: u32,
 ) -> f64 {
     keys.get(property)
-        .and_then(|track| sample(track, frame).ok())
+        .map(|track| sample_validated(track, frame))
         .unwrap_or(base)
 }
 
-fn collect_cues(nodes: &[Node], frames: u32, cues: &mut std::collections::BTreeSet<u32>) {
-    for node in nodes {
-        let (keys, repeat, offset, children) = match node {
-            Node::Rect(node) => (&node.keys, None, 0, &[][..]),
-            Node::Circle(node) => (&node.keys, None, 0, &[][..]),
-            Node::Image(node) => (&node.keys, None, 0, &[][..]),
-            Node::Text(node) => (&node.keys, None, 0, &[][..]),
-            Node::Group(node) => (
-                &node.keys,
-                node.repeat
-                    .map(|repeat| RepeatRange::new(repeat.start, repeat.end)),
-                node.offset,
-                &node.children[..],
-            ),
-        };
-        for track in keys.values() {
-            cues.extend(track.iter().map(|(frame, _)| *frame));
+fn animated_origin(
+    keys: &std::collections::BTreeMap<String, crate::scene::Keyframes>,
+    property: &str,
+    base: f64,
+    frame: u32,
+) -> Option<i32> {
+    match keys.get(property) {
+        Some(track) => snap_origin_validated(track, frame),
+        None => snap_origin_value(base),
+    }
+}
+
+const REPEAT_CUE_CYCLES: u32 = 16;
+
+fn insert_scene_cue(cues: &mut std::collections::BTreeSet<u32>, frames: u32, frame: i128) {
+    if frame >= 0 && frame < i128::from(frames) {
+        cues.insert(frame as u32);
+    }
+}
+
+fn insert_local_cue(
+    cues: &mut std::collections::BTreeSet<u32>,
+    frames: u32,
+    local_frame: u32,
+    time_offset: i128,
+    repeat: Option<SceneRepeatCopy>,
+) {
+    if let Some(repeat) = repeat {
+        if local_frame < repeat.start {
+            insert_scene_cue(cues, frames, i128::from(local_frame) + time_offset);
+            return;
         }
-        if offset > 0 {
-            if let Ok(offset) = u32::try_from(offset) {
-                if offset < frames {
-                    cues.insert(offset);
+        if local_frame < repeat.end {
+            let duration = repeat.end - repeat.start;
+            let phase = local_frame - repeat.start;
+            for cycle in 0..REPEAT_CUE_CYCLES {
+                let raw = i128::from(repeat.start)
+                    + i128::from(cycle) * i128::from(duration)
+                    + i128::from(phase);
+                let scene_frame = raw + time_offset;
+                if scene_frame >= i128::from(frames) {
+                    break;
                 }
+                insert_scene_cue(cues, frames, scene_frame);
             }
         }
-        if let Some(repeat) = repeat.and_then(|repeat| repeat.ok()) {
-            cues.insert(repeat.start());
-            cues.insert(repeat.end().saturating_sub(1));
+        return;
+    }
+    insert_scene_cue(cues, frames, i128::from(local_frame) + time_offset);
+}
+
+#[derive(Clone, Copy)]
+struct SceneRepeatCopy {
+    start: u32,
+    end: u32,
+}
+
+fn insert_track_cues(
+    cues: &mut std::collections::BTreeSet<u32>,
+    frames: u32,
+    keys: &std::collections::BTreeMap<String, crate::scene::Keyframes>,
+    time_offset: i128,
+    repeat: Option<SceneRepeatCopy>,
+) {
+    for track in keys.values() {
+        for (frame, _) in track {
+            insert_local_cue(cues, frames, *frame, time_offset, repeat);
         }
-        collect_cues(children, frames, cues);
+    }
+}
+
+/// Collect scene-frame candidates from local keyframes and group activation
+/// boundaries. Offsets compose exactly without repeats. With repeats we emit a
+/// bounded number of cycle occurrences; regular baseline samples below cover
+/// later cycles without unbounded work.
+fn collect_cues(
+    nodes: &[Node],
+    frames: u32,
+    cues: &mut std::collections::BTreeSet<u32>,
+    time_offset: i128,
+    activation_delay: i128,
+    repeat_context: Option<SceneRepeatCopy>,
+) {
+    for node in nodes {
+        let (keys, children) = match node {
+            Node::Rect(node) => (&node.keys, &[][..]),
+            Node::Circle(node) => (&node.keys, &[][..]),
+            Node::Image(node) => (&node.keys, &[][..]),
+            Node::Text(node) => (&node.keys, &[][..]),
+            Node::Group(node) => (&node.keys, &node.children[..]),
+        };
+        insert_track_cues(cues, frames, keys, time_offset, repeat_context);
+        if let Node::Group(group) = node {
+            let child_offset = time_offset + i128::from(group.offset);
+            let child_activation = activation_delay + i128::from(group.offset.max(0));
+            insert_scene_cue(cues, frames, child_activation);
+            let child_repeat = group.repeat.map(|repeat| SceneRepeatCopy {
+                start: repeat.start,
+                end: repeat.end,
+            });
+            if let Some(repeat) = child_repeat {
+                for local in [repeat.start, repeat.end.saturating_sub(1)] {
+                    insert_local_cue(cues, frames, local, child_offset, Some(repeat));
+                }
+            }
+            collect_cues(
+                children,
+                frames,
+                cues,
+                child_offset,
+                child_activation,
+                child_repeat,
+            );
+        }
     }
 }
 
@@ -315,7 +485,13 @@ fn candidate_frames(scene: &Scene) -> Vec<u32> {
         return (0..scene.frames).collect();
     }
     let mut cues = std::collections::BTreeSet::from([0, scene.frames - 1]);
-    collect_cues(&scene.nodes, scene.frames, &mut cues);
+    let samples = EXHAUSTIVE_FRAME_LIMIT;
+    for index in 0..samples {
+        let frame =
+            (u128::from(index) * u128::from(scene.frames - 1) / u128::from(samples - 1)) as u32;
+        cues.insert(frame);
+    }
+    collect_cues(&scene.nodes, scene.frames, &mut cues, 0, 0, None);
     cues.into_iter()
         .filter(|frame| *frame < scene.frames)
         .collect()
@@ -353,11 +529,15 @@ fn text_shape(node: &crate::scene::TextNode, frame: u32) -> Option<FloatRect> {
 fn leaf_shape(node: &Node, frame: u32) -> Option<(FloatRect, &'static str)> {
     match node {
         Node::Rect(node) => {
-            let x = animated_value(&node.keys, "x", node.x, frame);
-            let y = animated_value(&node.keys, "y", node.y, frame);
-            let width = animated_value(&node.keys, "width", node.width, frame);
-            let height = animated_value(&node.keys, "height", node.height, frame);
-            FloatRect::new(x, y, width, height)
+            let x = animated_origin(&node.keys, "x", node.x, frame)?;
+            let y = animated_origin(&node.keys, "y", node.y, frame)?;
+            let width = animated_value(&node.keys, "width", node.width, frame)
+                .floor()
+                .max(0.0);
+            let height = animated_value(&node.keys, "height", node.height, frame)
+                .floor()
+                .max(0.0);
+            FloatRect::new(f64::from(x), f64::from(y), width, height)
                 .ok()
                 .map(|rect| (rect, "x"))
         }
