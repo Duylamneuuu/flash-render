@@ -8,6 +8,8 @@
 //! replacement glyph `?` and are counted as replacements.
 
 use crate::canvas::Frame;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 /// Height of one bitmap glyph in pixels.
 pub const GLYPH_HEIGHT: u32 = 7;
@@ -534,6 +536,148 @@ pub fn layout_text(
         max_advance_width,
         height,
     })
+}
+
+/// Input for one cached laid-out text run.
+///
+/// `x` and `y` are validated scene positions but intentionally are not part
+/// of the cache identity: translation does not change glyph layout or
+/// metrics. `size` is a positive finite scale in units of the natural bitmap
+/// font size and is part of the identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextRunRequest<'a> {
+    pub text: &'a str,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub wrap_width: Option<u32>,
+    pub alignment: TextAlignment,
+}
+
+/// A scale-specific laid-out text run shared by cache entries.
+///
+/// `layout` remains in unscaled bitmap pixels so callers can combine it with
+/// their own transformed pen position. The scaled aggregate dimensions are
+/// precomputed and checked for finite results. There is deliberately no x/y
+/// position in this value because one run can be reused at every translation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub layout: TextLayout,
+    pub size: f64,
+    pub scaled_max_advance_width: f64,
+    pub scaled_container_width: f64,
+    pub scaled_height: f64,
+}
+
+impl TextRun {
+    fn new(layout: TextLayout, size: f64) -> Result<Self, String> {
+        fn scaled(value: u32, size: f64, name: &str) -> Result<f64, String> {
+            let value = f64::from(value) * size;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(format!("scaled text {name} is not finite"))
+            }
+        }
+
+        Ok(TextRun {
+            scaled_max_advance_width: scaled(layout.max_advance_width, size, "advance width")?,
+            scaled_container_width: scaled(layout.container_width, size, "container width")?,
+            scaled_height: scaled(layout.height, size, "height")?,
+            layout,
+            size,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct TextRunKey {
+    text: String,
+    size_bits: u64,
+    wrap_width: Option<u32>,
+    alignment: u8,
+}
+
+/// Bounded deterministic cache for scale-specific laid-out text runs.
+///
+/// The key contains the text, size, wrap width and alignment, but never the
+/// translation. Entries are shared immutably through `Arc`; eviction only
+/// affects future lookups. At most `capacity` entries are retained, evicting
+/// the oldest inserted entry when full.
+pub struct TextRunCache {
+    capacity: usize,
+    runs: BTreeMap<TextRunKey, Arc<TextRun>>,
+    insertion_order: VecDeque<TextRunKey>,
+}
+
+impl TextRunCache {
+    /// Create an empty cache retaining at most `capacity` entries. Capacity
+    /// zero is valid and computes every request without storing it.
+    pub fn new(capacity: usize) -> Self {
+        TextRunCache {
+            capacity,
+            runs: BTreeMap::new(),
+            insertion_order: VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    fn key(request: TextRunRequest<'_>) -> TextRunKey {
+        let alignment = match request.alignment {
+            TextAlignment::Left => 0,
+            TextAlignment::Center => 1,
+            TextAlignment::Right => 2,
+        };
+        TextRunKey {
+            text: request.text.to_string(),
+            size_bits: request.size.to_bits(),
+            wrap_width: request.wrap_width,
+            alignment,
+        }
+    }
+
+    /// Return a shared run for `request`, laying it out once per cache key.
+    ///
+    /// Changing text, size, wrap width or alignment uses a different key and
+    /// therefore lays out a fresh run. Changing only x/y reuses the exact
+    /// same shared value and metrics. Invalid input is rejected before it can
+    /// populate the cache.
+    pub fn get_or_layout(&mut self, request: TextRunRequest<'_>) -> Result<Arc<TextRun>, String> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err("text translation must be finite".to_string());
+        }
+        if !request.size.is_finite() || request.size <= 0.0 {
+            return Err("text size must be finite and greater than zero".to_string());
+        }
+
+        let key = Self::key(request);
+        if let Some(run) = self.runs.get(&key) {
+            return Ok(Arc::clone(run));
+        }
+
+        let layout = layout_text(request.text, request.wrap_width, request.alignment)?;
+        let run = Arc::new(TextRun::new(layout, request.size)?);
+        if self.capacity == 0 {
+            return Ok(run);
+        }
+
+        while self.runs.len() >= self.capacity {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.runs.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.runs.insert(key, Arc::clone(&run));
+        Ok(run)
+    }
 }
 
 /// Rasterize hard-wrapped bitmap text into `frame` with raw overwrite
