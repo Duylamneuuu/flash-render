@@ -80,6 +80,152 @@ impl Rect {
     }
 }
 
+/// A finite continuous rectangle with non-negative dimensions.
+///
+/// Scene positions and group clip boxes are fractional. `FloatRect` keeps
+/// those coordinates exact until a caller explicitly asks for conservative
+/// end-exclusive integer pixel bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl FloatRect {
+    /// Create a finite continuous rectangle with non-negative dimensions.
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Result<Self, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("continuous rectangle origin must be finite".to_string());
+        }
+        if !width.is_finite() || !height.is_finite() {
+            return Err("continuous rectangle dimensions must be finite".to_string());
+        }
+        if width < 0.0 || height < 0.0 {
+            return Err("continuous rectangle dimensions must be non-negative".to_string());
+        }
+        Ok(FloatRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Exclusive horizontal end.
+    pub fn end_x(&self) -> f64 {
+        self.x + self.width
+    }
+
+    /// Exclusive vertical end.
+    pub fn end_y(&self) -> f64 {
+        self.y + self.height
+    }
+
+    /// Whether this rectangle has no area.
+    pub fn is_empty(&self) -> bool {
+        self.width == 0.0 || self.height == 0.0
+    }
+
+    /// Transform this rectangle and return its conservative end-exclusive
+    /// integer bounds.
+    pub fn transformed_bounds(&self, transform: &AffineTransform) -> Result<Rect, String> {
+        transform.transform_float_rect_bounds(self)
+    }
+}
+
+/// Transform and conservative clip state for one point in a group hierarchy.
+///
+/// `local_to_root` maps coordinates in the current group's local space into
+/// root frame coordinates. `clip` is the intersection of conservative integer
+/// bounds for every ancestor clip box. It is intentionally conservative: a
+/// rotated exact clip is represented by the smallest end-exclusive integer
+/// rectangle containing it, never by an inward-rounded rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupTransformContext {
+    local_to_root: AffineTransform,
+    clip: Option<Rect>,
+}
+
+impl GroupTransformContext {
+    /// Create root state for an end-exclusive frame viewport.
+    pub fn root(width: u32, height: u32) -> Self {
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        GroupTransformContext {
+            local_to_root: AffineTransform::IDENTITY,
+            clip: if clip.is_empty() { None } else { Some(clip) },
+        }
+    }
+
+    /// Enter a group whose optional affine transform applies to child
+    /// coordinates before the group's `(x, y)` translation.
+    ///
+    /// `width` and `height` are the group's local end-exclusive clip box.
+    /// Empty clips stay representable but make every child bound empty.
+    pub fn enter_group(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        transform: Option<&AffineTransform>,
+    ) -> Result<Self, String> {
+        let translation = AffineTransform::translation(x, y)?;
+        let local_to_parent = match transform {
+            Some(transform) => transform.then(&translation)?,
+            None => translation,
+        };
+        let local_to_root = local_to_parent.then(&self.local_to_root)?;
+        let local_clip = FloatRect::new(0.0, 0.0, width, height)?;
+        let clip = if local_clip.is_empty() {
+            None
+        } else {
+            let transformed_clip = local_clip.transformed_bounds(&local_to_root)?;
+            match (self.clip, transformed_clip) {
+                (Some(parent), child) => parent.intersection(&child),
+                (None, _) => None,
+            }
+        };
+        Ok(GroupTransformContext {
+            local_to_root,
+            clip,
+        })
+    }
+
+    /// Transform mapping current group-local coordinates into root coordinates.
+    pub fn local_to_root(&self) -> &AffineTransform {
+        &self.local_to_root
+    }
+
+    /// Conservative end-exclusive integer clip in root coordinates.
+    pub fn clip(&self) -> Option<Rect> {
+        self.clip
+    }
+
+    /// Transform a child rectangle into conservative root integer bounds and
+    /// intersect those bounds with every propagated group clip.
+    ///
+    /// The result is `None` for an empty child or a child completely outside
+    /// the conservative clip. Positive-area output may be larger than the
+    /// exact rotated coverage but is never smaller.
+    pub fn child_bounds(&self, child: &FloatRect) -> Result<Option<Rect>, String> {
+        if child.is_empty() {
+            return Ok(None);
+        }
+        let bounds = child.transformed_bounds(&self.local_to_root)?;
+        Ok(match self.clip {
+            Some(clip) => bounds.intersection(&clip),
+            None => None,
+        })
+    }
+}
+
 /// A finite 2D affine transform using the matrix convention
 /// `x' = a*x + c*y + e` and `y' = b*x + d*y + f`.
 ///
@@ -204,7 +350,7 @@ impl AffineTransform {
         Ok((out_x, out_y))
     }
 
-    /// Transform the four continuous rectangle corners and return the smallest
+    /// Transform the four integer rectangle corners and return the smallest
     /// end-exclusive integer rectangle containing their bounds.
     ///
     /// The actual extrema are floored/ceiled without a proximity snap so a
@@ -212,10 +358,24 @@ impl AffineTransform {
     /// if any transformed coordinate is non-finite, its origin leaves the
     /// signed `i32` range, or its width/height exceeds `u32`.
     pub fn transform_rect_bounds(&self, rect: &Rect) -> Result<Rect, String> {
-        let x0 = f64::from(rect.x);
-        let y0 = f64::from(rect.y);
-        let x1 = rect.end_x() as f64;
-        let y1 = rect.end_y() as f64;
+        self.transform_corner_bounds(
+            f64::from(rect.x),
+            f64::from(rect.y),
+            rect.end_x() as f64,
+            rect.end_y() as f64,
+        )
+    }
+
+    /// Transform the four continuous rectangle corners and return the smallest
+    /// end-exclusive integer rectangle containing their bounds.
+    ///
+    /// The same outward floor/ceil rule as [`Self::transform_rect_bounds`]
+    /// applies, so fractional input edges never lose coverage.
+    pub fn transform_float_rect_bounds(&self, rect: &FloatRect) -> Result<Rect, String> {
+        self.transform_corner_bounds(rect.x, rect.y, rect.end_x(), rect.end_y())
+    }
+
+    fn transform_corner_bounds(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Result<Rect, String> {
         let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
