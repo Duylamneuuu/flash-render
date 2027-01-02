@@ -630,12 +630,20 @@ fn run_render_inner(args: RenderArgs) -> Result<(), RunFailure> {
         .as_ref()
         .map(|path| png_sequence_export(&document, path, args.output.as_ref()))
         .transpose()?;
-    let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
+    let asset_root = asset_cache(&args.scene, args.asset_root.as_ref())?
+        .root()
+        .to_path_buf();
     let mut encoder = export
         .map(encode::FFmpegEncoder::spawn)
         .transpose()
         .map_err(|error| runtime(format!("error: failed to start ffmpeg: {error}")))?;
     for index in 0..document.frames {
+        let mut assets = ImageAssetCache::new(&asset_root).map_err(|error| {
+            runtime(format!(
+                "error: invalid asset root {}: {error}",
+                asset_root.display()
+            ))
+        })?;
         let frame = render_document_frame(&document, index, &mut assets)?;
         if let Some(encoder) = encoder.as_mut() {
             encoder.write_frame(frame.bytes()).map_err(|error| {
