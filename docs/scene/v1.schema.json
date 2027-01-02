@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/Duylamneuuu/flash-render/main/docs/scene/v1.schema.json",
   "title": "FLASH scene v1",
-  "description": "Structural schema for FLASH scene format version 1. The Rust parser additionally enforces semantic constraints that JSON Schema cannot express here: the width*height pixel budget, finite f64 numeric values, unique node ids across nested groups, strictly increasing keyframes inside the scene frame range, non-escaping portable image paths, valid affine transforms, and the maximum group nesting depth.",
+  "description": "Structural schema for FLASH scene format version 1. The Rust parser additionally enforces semantic constraints that JSON Schema cannot express here: the width*height pixel budget, finite f64 numeric values, exact decimal lexical forms for integer fields, unique node ids across nested groups, strictly increasing keyframes inside the scene frame range, non-escaping portable image paths, valid affine transforms, and the maximum group nesting depth.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "width", "height", "fps", "frames", "background", "nodes"],
