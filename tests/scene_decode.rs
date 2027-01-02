@@ -40,7 +40,7 @@ fn rejects_unknown_node_kind_with_field_path() {
 fn rejects_duplicate_ids_at_second_node_path() {
     let input = valid_scene().replace(
         "    ]",
-        r##",{"id":"sun","kind":"rect","x":1,"y":2,"width":3,"height":4,"fill":"#fff"}
+        r##",{"id":"sun","kind":"rect","x":1,"y":2,"width":3,"height":4,"fill":"#FFFFFF"}
       ]"##,
     );
     let err = parse(&input).expect_err("duplicate ids must fail");
@@ -162,9 +162,9 @@ fn unknown_named_fields_report_field_paths() {
 
 #[test]
 fn json_string_escapes_and_unicode_are_decoded() {
-    let input = valid_scene().replace("#0E1420", r#"A\nB\u0021\uD83D\uDE00"#);
+    let input = valid_scene().replace(r#""id":"sun""#, r#""id":"A\nB\u0021\uD83D\uDE00""#);
     let scene = parse(&input).unwrap();
-    assert_eq!(scene.background, "A\nB!😀");
+    assert_eq!(scene.nodes[0].id(), "A\nB!😀");
 }
 
 #[test]
