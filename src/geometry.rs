@@ -257,6 +257,91 @@ pub fn transformed_dirty_region(
     Ok(region)
 }
 
+/// One finite root-space point in a geometry debug overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Machine-readable debug guides for one transformed rectangular shape.
+///
+/// `outline` contains the exact transformed local corners in root coordinates
+/// in clockwise local order: top-left, top-right, bottom-right, bottom-left.
+/// `bounds` is the conservative end-exclusive integer pixel footprint after
+/// any caller-supplied group clipping. The outline is continuous and exact;
+/// the bounds are the outward integer coverage used for raster invalidation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeDebugOverlay {
+    pub outline: [DebugPoint; 4],
+    pub bounds: Option<Rect>,
+}
+
+impl ShapeDebugOverlay {
+    /// Serialize the overlay as stable compact JSON with finite numeric
+    /// coordinates. This is intended for diagnostics consumed by agents and
+    /// preview tooling; it is not part of the scene document format.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"outline\":[");
+        for (index, point) in self.outline.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.push_str("{\"x\":");
+            out.push_str(&point.x.to_string());
+            out.push_str(",\"y\":");
+            out.push_str(&point.y.to_string());
+            out.push('}');
+        }
+        out.push_str("],\"bounds\":");
+        match self.bounds {
+            Some(bounds) => {
+                out.push_str("{\"x\":");
+                out.push_str(&bounds.x.to_string());
+                out.push_str(",\"y\":");
+                out.push_str(&bounds.y.to_string());
+                out.push_str(",\"width\":");
+                out.push_str(&bounds.width.to_string());
+                out.push_str(",\"height\":");
+                out.push_str(&bounds.height.to_string());
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Build exact root-space debug guides for a rectangular shape under one
+/// affine transform.
+///
+/// A non-empty shape also carries its conservative integer transformed bounds.
+/// An empty shape keeps its degenerate outline for diagnostics but has no
+/// pixel bounds.
+pub fn shape_debug_overlay(
+    shape: &FloatRect,
+    transform: &AffineTransform,
+) -> Result<ShapeDebugOverlay, String> {
+    let corners = [
+        (shape.x, shape.y),
+        (shape.end_x(), shape.y),
+        (shape.end_x(), shape.end_y()),
+        (shape.x, shape.end_y()),
+    ];
+    let mut outline = [DebugPoint { x: 0.0, y: 0.0 }; 4];
+    for (index, (x, y)) in corners.into_iter().enumerate() {
+        let (x, y) = transform.transform_point(x, y)?;
+        outline[index] = DebugPoint { x, y };
+    }
+    let bounds = if shape.is_empty() {
+        None
+    } else {
+        Some(shape.transformed_bounds(transform)?)
+    };
+    Ok(ShapeDebugOverlay { outline, bounds })
+}
+
 /// Transform and conservative clip state for one point in a group hierarchy.
 ///
 /// `local_to_root` maps coordinates in the current group's local space into
@@ -345,6 +430,22 @@ impl GroupTransformContext {
             Some(clip) => bounds.intersection(&clip),
             None => None,
         })
+    }
+
+    /// Build exact root-space debug guides for a child rectangle in this
+    /// nested group context.
+    ///
+    /// The outline follows the full `local_to_root` transform, including
+    /// rotation and nested translations. `bounds` uses the same conservative
+    /// clipping as [`Self::child_bounds`], so guide coordinates can be checked
+    /// directly against the pixels an incremental renderer would invalidate.
+    pub fn debug_overlay(&self, child: &FloatRect) -> Result<ShapeDebugOverlay, String> {
+        let mut overlay = shape_debug_overlay(child, &self.local_to_root)?;
+        overlay.bounds = match (overlay.bounds, self.clip) {
+            (Some(bounds), Some(clip)) => bounds.intersection(&clip),
+            _ => None,
+        };
+        Ok(overlay)
     }
 }
 
