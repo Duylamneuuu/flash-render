@@ -4,7 +4,7 @@
 //! The rules are conservative at frame granularity. If identity inputs do not
 //! prove a frame is unaffected, that frame is invalidated.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A non-empty half-open frame range `[start, end)`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -103,6 +103,67 @@ pub fn subtract_ranges(candidate: FrameRange, invalid: &[FrameRange]) -> Vec<Fra
         }
     }
     reusable
+}
+
+const FNV1A_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+const ASSET_BYTES_DOMAIN: &[u8] = b"flash-cache asset bytes v1";
+const ASSET_SET_DOMAIN: &[u8] = b"flash-cache ordered assets v1";
+
+fn fnv1a_update(mut state: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        state ^= u64::from(*byte);
+        state = state.wrapping_mul(FNV1A_PRIME);
+    }
+    state
+}
+
+fn fnv1a_len(state: u64, len: usize) -> u64 {
+    fnv1a_update(state, &(len as u64).to_le_bytes())
+}
+
+fn fnv1a_part(state: u64, bytes: &[u8]) -> u64 {
+    fnv1a_update(fnv1a_len(state, bytes.len()), bytes)
+}
+
+/// Canonical content fingerprint for one asset's exact bytes.
+///
+/// This is a deterministic FNV-1a based cache identity, not a cryptographic
+/// integrity proof. Renderer/schema version changes remain separate cache-key
+/// inputs, so the implementation may be replaced deliberately in a later
+/// renderer version without silently reusing old entries.
+pub fn asset_bytes_fingerprint(bytes: &[u8]) -> u64 {
+    let state = fnv1a_update(FNV1A_OFFSET, ASSET_BYTES_DOMAIN);
+    fnv1a_part(state, bytes)
+}
+
+/// Canonical fingerprint for a set of named assets.
+///
+/// Input order does not affect the result; source names are sorted. Names must
+/// be non-empty and unique because duplicates cannot both be represented in
+/// one canonical cache identity. Path safety remains owned by the image lane;
+/// these names are labels for dependency identity only.
+pub fn ordered_asset_fingerprint<'a, I>(assets: I) -> Result<u64, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
+    let mut ordered = BTreeMap::new();
+    for (source, bytes) in assets {
+        if source.is_empty() {
+            return Err("asset source must be non-empty".to_string());
+        }
+        if ordered.insert(source, bytes).is_some() {
+            return Err(format!("duplicate asset source {source:?}"));
+        }
+    }
+
+    let mut state = fnv1a_update(FNV1A_OFFSET, ASSET_SET_DOMAIN);
+    state = fnv1a_len(state, ordered.len());
+    for (source, bytes) in ordered {
+        state = fnv1a_part(state, source.as_bytes());
+        state = fnv1a_part(state, bytes);
+    }
+    Ok(state)
 }
 
 fn validate_keyframe_track(keys: &[(u32, f64)], timeline_frames: u32) -> Result<(), String> {
@@ -271,6 +332,26 @@ impl CacheKey {
     /// Ordered node dependencies in painter order.
     pub fn nodes(&self) -> &[NodeDependency] {
         &self.nodes
+    }
+
+    /// Renderer implementation version included in this cache identity.
+    pub fn renderer_version(&self) -> &str {
+        &self.renderer_version
+    }
+
+    /// Scene/cache schema version included in this cache identity.
+    pub fn schema_version(&self) -> &str {
+        &self.schema_version
+    }
+
+    /// Canonical fingerprint of renderer settings.
+    pub fn settings_fingerprint(&self) -> u64 {
+        self.settings_fingerprint
+    }
+
+    /// Canonical fingerprint of all asset byte dependencies.
+    pub fn asset_fingerprint(&self) -> u64 {
+        self.asset_fingerprint
     }
 
     /// Compute frame spans that cannot be reused when moving from this key to
