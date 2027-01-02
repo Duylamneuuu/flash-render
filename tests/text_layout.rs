@@ -98,6 +98,23 @@ fn zero_or_too_narrow_widths_are_explicit_errors() {
 }
 
 #[test]
+fn exact_width_word_does_not_carry_separator_into_next_line() {
+    let layout = layout_text("aa bb", Some(12), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&layout), vec!["aa", "bb"]);
+    assert_eq!(
+        layout
+            .lines
+            .iter()
+            .map(|line| line.advance_width)
+            .collect::<Vec<_>>(),
+        vec![12, 12]
+    );
+
+    let trailing = layout_text("aa ", Some(12), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&trailing), vec!["aa"]);
+}
+
+#[test]
 fn trailing_spaces_consumed_at_wrap_do_not_create_spurious_blank_lines() {
     let layout = layout_text("AB  ", Some(16), TextAlignment::Left).unwrap();
     assert_eq!(texts(&layout), vec!["AB"]);
