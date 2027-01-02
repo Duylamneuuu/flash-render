@@ -307,8 +307,11 @@ fn scene_error_diagnostic(error: &str) -> Diagnostic {
 }
 
 fn split_scene_error(error: &str) -> (&str, &str) {
-    if let Some((field, _)) = error.rsplit_once(": unknown field") {
+    if let Some(field) = error.strip_suffix(": unknown field") {
         return (field, "unknown field");
+    }
+    if let Some(field) = error.strip_suffix(": unsupported animated property") {
+        return (field, "unsupported animated property");
     }
     error
         .split_once(':')
@@ -317,13 +320,17 @@ fn split_scene_error(error: &str) -> (&str, &str) {
 }
 
 fn scene_error_path(field: &str, detail: &str) -> String {
-    if detail == "unknown field" {
+    if detail == "unknown field" || detail == "unsupported animated property" {
         if field.is_empty() {
             "$".to_string()
         } else {
             format!("$.{field}")
         }
-    } else if field.is_empty() || field == "scene" || field == "scene json" || field.contains(',') {
+    } else if field.is_empty()
+        || field == "scene"
+        || field == "scene json"
+        || (field == "width,height" && detail.starts_with("scene pixels"))
+    {
         "$".to_string()
     } else {
         format!("$.{field}")

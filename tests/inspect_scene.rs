@@ -11,6 +11,12 @@ fn valid_scene() -> &'static str {
     }"##
 }
 
+fn scene_with_dimensions(width: u32, height: u32) -> String {
+    valid_scene()
+        .replace(r#""width": 160"#, &format!(r#""width": {width}"#))
+        .replace(r#""height": 90"#, &format!(r#""height": {height}"#))
+}
+
 #[test]
 fn golden_json_for_example_reports_predicted_frame_count() {
     assert_eq!(
@@ -95,4 +101,43 @@ fn golden_json_for_unknown_field_containing_colon() {
         inspect_scene_json(&input),
         r#"{"version":1,"valid":false,"predicted_frames":null,"diagnostics":[{"code":"invalid-field","severity":"error","node":null,"path":"$.x:y","frame":null,"hint":"Correct the identified scene field at $.x:y: unknown field"}]}"#
     );
+}
+
+#[test]
+fn unknown_field_text_inside_node_kind_is_not_an_unknown_field_suffix() {
+    let input = valid_scene().replace(r#""kind":"rect""#, r#""kind":"bad: unknown field""#);
+    let inspection = inspect_scene(&input);
+    let diagnostic = &inspection.diagnostics()[0];
+    assert_eq!(diagnostic.code(), codes::INVALID_FIELD);
+    assert_eq!(diagnostic.path(), "$.nodes[0].kind");
+    assert!(diagnostic.hint().contains("unknown node kind"));
+}
+
+#[test]
+fn unsupported_animated_property_paths_preserve_punctuation() {
+    for (property, expected_path) in [
+        ("x:y", "$.nodes[0].keys.x:y"),
+        ("a,b", "$.nodes[0].keys.a,b"),
+    ] {
+        let keys = format!(r#""keys":{{"{property}":[[0,0]]}}"#);
+        let input = valid_scene().replace(r#""keys":{"x":[[0,0],[23,144]]}"#, &keys);
+        let inspection = inspect_scene(&input);
+        let diagnostic = &inspection.diagnostics()[0];
+        assert_eq!(
+            diagnostic.code(),
+            codes::INVALID_FIELD,
+            "property {property}"
+        );
+        assert_eq!(diagnostic.path(), expected_path, "property {property}");
+    }
+}
+
+#[test]
+fn only_real_width_height_pixel_limit_uses_aggregate_root_path() {
+    let input = scene_with_dimensions(4096, 4097);
+    let inspection = inspect_scene(&input);
+    let diagnostic = &inspection.diagnostics()[0];
+    assert_eq!(diagnostic.code(), codes::RESOURCE_LIMIT);
+    assert_eq!(diagnostic.path(), "$");
+    assert!(diagnostic.hint().contains("scene pixels"));
 }
