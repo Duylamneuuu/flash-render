@@ -5,8 +5,12 @@
 //! in ascending `y` order. Circle coverage is deterministic center sampling: a
 //! pixel is covered when its center lies inside the circle.
 
-use crate::canvas::{MAX_AXIS, MAX_PIXELS};
+use crate::blend;
+use crate::canvas::{Frame, MAX_AXIS, MAX_PIXELS};
+use crate::color;
 use crate::geometry::Rect;
+use crate::motion;
+use crate::scene::{Node, Scene};
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -158,4 +162,109 @@ pub fn circle_spans(
         spans.push(Span { y, x_start, x_end });
     }
     Ok(spans)
+}
+
+fn animated_value(
+    base: f64,
+    keys: Option<&crate::scene::Keyframes>,
+    frame: u32,
+) -> Result<f64, String> {
+    match keys {
+        Some(track) => motion::sample(track, frame),
+        None => Ok(base),
+    }
+}
+
+fn animated_origin(
+    base: f64,
+    keys: Option<&crate::scene::Keyframes>,
+    frame: u32,
+) -> Result<i32, String> {
+    match keys {
+        Some(track) => motion::snap_rect_origin_track(track, frame),
+        None => motion::snap_rect_origin(base),
+    }
+}
+
+fn snap_rect_extent(value: f64, path: &str) -> Result<u32, String> {
+    if !value.is_finite() {
+        return Err(format!("{path}: rectangle extent must be finite"));
+    }
+    if value < 0.0 {
+        return Err(format!("{path}: rectangle extent must be non-negative"));
+    }
+    let floored = value.floor();
+    if floored > f64::from(u32::MAX) {
+        return Err(format!(
+            "{path}: rectangle extent {value} exceeds u32 after rounding down"
+        ));
+    }
+    Ok(floored as u32)
+}
+
+/// Render one validated v1 scene frame as straight RGBA8.
+///
+/// The frame is initialized to the scene background, then rectangle nodes are
+/// painted in scene painter order with source-over composition. Animated `x`
+/// and `y` origins are sampled at the zero-based frame index and snapped by
+/// rounding down as required by the cross-lane contract. Animated `width` and
+/// `height` use the same floor-to-grid assumption because the v1 geometry
+/// contract stores integer end-exclusive rectangles; fractional coverage is
+/// outside this card's scope. Out-of-range frame indexes, malformed colors,
+/// non-finite geometry and values outside the integer rectangle representation
+/// are explicit errors naming their field path.
+pub fn render_frame(scene: &Scene, index: u32) -> Result<Frame, String> {
+    let clock = motion::FrameClock::new(scene.fps, scene.frames)
+        .map_err(|err| format!("scene timing: {err}"))?;
+    clock
+        .validate_frame(index)
+        .map_err(|err| format!("frame index: {err}"))?;
+
+    let background =
+        color::parse_hex(&scene.background).map_err(|err| format!("background: {err}"))?;
+    let mut frame = Frame::new(scene.width, scene.height)?;
+    for pixel in frame.bytes_mut().as_chunks_mut::<4>().0 {
+        pixel.copy_from_slice(&background);
+    }
+
+    for (node_index, node) in scene.nodes.iter().enumerate() {
+        let Node::Rect(rect_node) = node;
+        let base_path = format!("nodes[{node_index}]");
+        let x = animated_origin(rect_node.x, rect_node.keys.get("x"), index)
+            .map_err(|err| format!("{base_path}.x: {err}"))?;
+        let y = animated_origin(rect_node.y, rect_node.keys.get("y"), index)
+            .map_err(|err| format!("{base_path}.y: {err}"))?;
+        let width_value = animated_value(rect_node.width, rect_node.keys.get("width"), index)
+            .map_err(|err| format!("{base_path}.width: {err}"))?;
+        let height_value = animated_value(rect_node.height, rect_node.keys.get("height"), index)
+            .map_err(|err| format!("{base_path}.height: {err}"))?;
+        let width = snap_rect_extent(width_value, &format!("{base_path}.width"))?;
+        let height = snap_rect_extent(height_value, &format!("{base_path}.height"))?;
+        let fill =
+            color::parse_hex(&rect_node.fill).map_err(|err| format!("{base_path}.fill: {err}"))?;
+
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let spans = rectangle_spans(rect, scene.width, scene.height)?;
+        let frame_width = frame.width() as usize;
+        let bytes = frame.bytes_mut();
+        for span in spans {
+            for x in span.x_start..span.x_end {
+                let offset = (span.y as usize * frame_width + x as usize) * 4;
+                let dst = [
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ];
+                bytes[offset..offset + 4].copy_from_slice(&blend::over(fill, dst));
+            }
+        }
+    }
+
+    Ok(frame)
 }
