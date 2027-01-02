@@ -32,6 +32,10 @@
       "diagnostic": "negative/negative-width-keyframe.expected.txt"
     },
     {
+      "input": "negative/trailing-newline-background.json",
+      "diagnostic": "negative/trailing-newline-background.expected.txt"
+    },
+    {
       "input": "negative/unknown-node-kind.json",
       "diagnostic": "negative/unknown-node-kind.expected.txt"
     },

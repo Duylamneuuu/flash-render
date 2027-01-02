@@ -31,6 +31,11 @@ const NEGATIVE_FIXTURES: &[(&str, &str, &str)] = &[
         include_str!("../fixtures/scene/v1/negative/malformed-background.expected.txt"),
     ),
     (
+        "trailing-newline-background",
+        include_str!("../fixtures/scene/v1/negative/trailing-newline-background.json"),
+        include_str!("../fixtures/scene/v1/negative/trailing-newline-background.expected.txt"),
+    ),
+    (
         "unknown-node-kind",
         include_str!("../fixtures/scene/v1/negative/unknown-node-kind.json"),
         include_str!("../fixtures/scene/v1/negative/unknown-node-kind.expected.txt"),
@@ -74,7 +79,7 @@ fn published_schema_is_embedded_and_declares_v1_shape() {
         include_str!("../docs/scene/v1.schema.json")
     );
     for required in [
-        "https://json-schema.org/draft/2020-12/schema",
+        "http://json-schema.org/draft-07/schema#",
         "\"title\": \"FLASH scene v1\"",
         "\"version\"",
         "\"const\": 1",
@@ -84,6 +89,10 @@ fn published_schema_is_embedded_and_declares_v1_shape() {
         "\"textNode\"",
         "\"groupNode\"",
         "\"additionalProperties\": false",
+        "\"minLength\": 7",
+        "\"maxLength\": 7",
+        "\"minLength\": 9",
+        "\"maxLength\": 9",
     ] {
         assert!(
             SCENE_V1_SCHEMA_JSON.contains(required),
@@ -109,7 +118,7 @@ fn positive_compatibility_fixtures_parse() {
 
 #[test]
 fn negative_compatibility_fixtures_have_stable_exact_diagnostics() {
-    assert_eq!(NEGATIVE_FIXTURES.len(), 9);
+    assert_eq!(NEGATIVE_FIXTURES.len(), 10);
     for (name, input, expected) in NEGATIVE_FIXTURES {
         let err = parse(input).expect_err("negative fixture must fail");
         assert_eq!(err, expected.trim_end_matches('\n'), "{name}");
