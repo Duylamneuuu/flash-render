@@ -141,3 +141,32 @@ fn nested_group_time_offsets_compose_before_children_render() {
         assert_eq!(pixel(&frame, 3, 2), expected, "frame {index}");
     }
 }
+
+#[test]
+fn affine_group_transform_scales_children_and_clip_together() {
+    let input = scene(
+        r##"{"id":"back","kind":"rect","x":0,"y":0,"width":10,"height":6,"fill":"#FF0000"},
+            {"id":"scaled","kind":"group","x":2,"y":1,"width":1,"height":2,
+              "transform":{"a":2,"b":0,"c":0,"d":2,"e":0,"f":0},"children":[
+              {"id":"fill","kind":"rect","x":0,"y":0,"width":2,"height":1,"fill":"#00FF00"}
+            ]}"##,
+        1,
+    );
+    let scene = parse(&input).unwrap();
+    let frame = render_frame(&scene, 0).unwrap();
+    assert_eq!(pixel(&frame, 2, 1), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 3, 1), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 4, 1), [255, 0, 0, 255]);
+}
+
+#[test]
+fn huge_text_alignment_width_does_not_force_huge_raster_allocation() {
+    let input = scene(
+        r##"{"id":"caption","kind":"text","x":0,"y":0,"text":"H","fill":"#FFFFFF","size":1,
+             "width":1000000,"align":"right"}"##,
+        1,
+    );
+    let scene = parse(&input).unwrap();
+    let frame = render_frame(&scene, 0).unwrap();
+    assert_eq!(pixel(&frame, 0, 0), [0, 0, 255, 255]);
+}

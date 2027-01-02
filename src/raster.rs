@@ -12,7 +12,10 @@ use crate::geometry::{AffineTransform, FloatRect, Rect};
 use crate::image::ImageAssetCache;
 use crate::motion::{self, GroupTimeTransform, RepeatRange};
 use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
-use crate::text::{layout_text, rasterize_text, TextAlignment, LINE_ADVANCE};
+use crate::text::{
+    glyph_bitmap, glyph_metrics, layout_text, TextAlignment, GLYPH_HEIGHT, LINE_ADVANCE,
+    MAX_GLYPH_WIDTH,
+};
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -678,11 +681,19 @@ fn animated_positive_extent(
     snap_rect_extent(value, path)
 }
 
-fn text_layout_frame(
+struct PreparedText {
+    layout: crate::text::TextLayout,
+    x: f64,
+    y: f64,
+    size: f64,
+    fill: [u8; 4],
+}
+
+fn prepare_text(
     node: &crate::scene::TextNode,
     frame_index: u32,
     path: &str,
-) -> Result<(Frame, f64, f64, u32, u32), String> {
+) -> Result<PreparedText, String> {
     let x = animated_value(node.x, node.keys.get("x"), frame_index)
         .map_err(|err| format!("{path}.x: {err}"))?;
     let y = animated_value(node.y, node.keys.get("y"), frame_index)
@@ -716,30 +727,78 @@ fn text_layout_frame(
     };
     let layout = layout_text(&node.text, wrap_width, alignment)
         .map_err(|err| format!("{path}.text: {err}"))?;
-    if layout.container_width == 0 || node.text.is_empty() {
-        return Ok((Frame::new(1, 1)?, x, y, 0, 0));
-    }
-    let mut natural = Frame::new(layout.container_width, layout.height)?;
     let fill = color::parse_hex(&node.fill).map_err(|err| format!("{path}.fill: {err}"))?;
-    for (line_index, line) in layout.lines.iter().enumerate() {
-        rasterize_text(
-            &mut natural,
-            line.x_offset as i32,
-            (line_index as u32 * LINE_ADVANCE) as i32,
-            &line.text,
-            fill,
-        );
+    Ok(PreparedText {
+        layout,
+        x,
+        y,
+        size,
+        fill,
+    })
+}
+
+fn sample_prepared_text(text: &PreparedText, local_x: f64, local_y: f64) -> Option<[u8; 4]> {
+    let relative_x = local_x - text.x;
+    let relative_y = local_y - text.y;
+    if relative_x < 0.0 || relative_y < 0.0 {
+        return None;
     }
-    let scale_dimension = |dimension: u32| -> Result<u32, String> {
-        let scaled = (f64::from(dimension) * size).floor();
-        if scaled > f64::from(u32::MAX) {
-            return Err(format!("{path}.size: scaled text extent exceeds u32"));
+    let line_stride = f64::from(LINE_ADVANCE) * text.size;
+    if line_stride <= 0.0 {
+        return None;
+    }
+    let line_index = (relative_y / line_stride).floor();
+    if line_index < 0.0 || line_index >= text.layout.lines.len() as f64 {
+        return None;
+    }
+    let line_index = line_index as usize;
+    let line = &text.layout.lines[line_index];
+    let glyph_y = relative_y / text.size - line_index as f64 * f64::from(LINE_ADVANCE);
+    if glyph_y < 0.0 || glyph_y >= f64::from(GLYPH_HEIGHT) {
+        return None;
+    }
+    let row = glyph_y as usize;
+    let mut cursor = relative_x / text.size - f64::from(line.x_offset);
+    if cursor < 0.0 {
+        return None;
+    }
+    for value in line.text.chars() {
+        let metrics = glyph_metrics(value);
+        if cursor < f64::from(metrics.advance) {
+            if cursor < f64::from(metrics.width) {
+                let column = cursor as u32;
+                if column < MAX_GLYPH_WIDTH {
+                    let mask = 1u8 << (MAX_GLYPH_WIDTH - 1 - column);
+                    if glyph_bitmap(value)[row] & mask != 0 {
+                        return Some(text.fill);
+                    }
+                }
+            }
+            return None;
         }
-        Ok(scaled as u32)
-    };
-    let output_width = scale_dimension(layout.container_width)?;
-    let output_height = scale_dimension(layout.height)?;
-    Ok((natural, x, y, output_width, output_height))
+        cursor -= f64::from(metrics.advance);
+    }
+    None
+}
+
+fn prepared_text_bounds(text: &PreparedText, path: &str) -> Result<FloatRect, String> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for line in &text.layout.lines {
+        if line.text.is_empty() {
+            continue;
+        }
+        let start = f64::from(line.x_offset) * text.size;
+        let end = start + f64::from(line.advance_width) * text.size;
+        min_x = min_x.min(start);
+        max_x = max_x.max(end);
+    }
+    if !min_x.is_finite() {
+        return FloatRect::new(text.x, text.y, 0.0, 0.0).map_err(|err| format!("{path}: {err}"));
+    }
+    let height = f64::from(text.layout.height) * text.size;
+    FloatRect::new(text.x + min_x, text.y, max_x - min_x, height)
+        .map_err(|err| format!("{path}: scaled text bounds: {err}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,10 +938,8 @@ fn render_nodes(
                 )?;
             }
             Node::Text(text_node) => {
-                let (sprite, x, y, width, height) =
-                    text_layout_frame(text_node, frame_index, &base_path)?;
-                let shape = FloatRect::new(x, y, f64::from(width), f64::from(height))
-                    .map_err(|err| format!("{base_path}: {err}"))?;
+                let text = prepare_text(text_node, frame_index, &base_path)?;
+                let shape = prepared_text_bounds(&text, &base_path)?;
                 render_leaf(
                     frame,
                     target_origin_x,
@@ -890,9 +947,7 @@ fn render_nodes(
                     context,
                     shape,
                     &base_path,
-                    move |local_x, local_y| {
-                        scaled_frame_pixel(&sprite, x, y, width, height, local_x, local_y)
-                    },
+                    move |local_x, local_y| sample_prepared_text(&text, local_x, local_y),
                 )?;
             }
             Node::Group(group) => {
