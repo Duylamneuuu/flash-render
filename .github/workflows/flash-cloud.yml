@@ -12,7 +12,7 @@ on:
         description: Official issue number
         required: true
   workflow_run:
-    workflows: ["FLASH CI", "FLASH submit"]
+    workflows: ["FLASH CI", "FLASH submit", "FLASH review signal"]
     types: [completed]
     branches: ["flash/**"]
 
@@ -30,6 +30,8 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        ((github.event.workflow_run.event == 'pull_request' ||
+         (github.event.workflow_run.event == 'pull_request_review' &&
+          github.event.workflow_run.conclusion == 'success') ||
          (github.event.workflow_run.event == 'push' &&
           github.event.workflow_run.actor.id == 241148414 &&
           github.event.workflow_run.conclusion == 'success')) &&
