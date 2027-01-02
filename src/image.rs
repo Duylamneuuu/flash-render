@@ -7,7 +7,9 @@
 
 use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
 use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -369,6 +371,180 @@ impl ImageAssetCache {
     /// Number of successfully decoded assets currently cached.
     pub fn cached_len(&self) -> usize {
         self.decoded.len()
+    }
+}
+
+fn scaled_asset_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(bytes.len() as u64);
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ScaledAssetKey {
+    source: String,
+    output_width: u32,
+    output_height: u32,
+    asset_fingerprint: u64,
+}
+
+struct ScaledAssetEntry {
+    pixels: Arc<[u8]>,
+    byte_len: usize,
+    last_used: u64,
+}
+
+/// Project-rooted, byte-limited least-recently-used cache for scaled PNG pixels.
+///
+/// Every request validates the same portable source path rules as
+/// [`ImageAssetCache`] and reads the current asset bytes before reuse. The
+/// cache key includes the exact output dimensions and a process-local content
+/// fingerprint, so replacing a same-name asset misses rather than reusing
+/// pixels from the old bytes. Decode and scale errors are not cached. Entries
+/// that cannot fit in the configured byte budget are returned once but not
+/// retained. The fingerprint is a cache identity, not a cryptographic proof;
+/// callers requiring cryptographic integrity must validate assets separately.
+pub struct ScaledImageCache {
+    assets: ImageAssetCache,
+    max_scaled_bytes: usize,
+    scaled: HashMap<ScaledAssetKey, ScaledAssetEntry>,
+    total_scaled_bytes: usize,
+    use_clock: u64,
+}
+
+impl ScaledImageCache {
+    /// Create a scaled-image cache rooted at an existing project directory.
+    ///
+    /// `max_scaled_bytes` is a hard cap for retained scaled RGBA pixels. A zero
+    /// cap disables retention while still decoding and scaling each request.
+    pub fn new(root: impl AsRef<Path>, max_scaled_bytes: usize) -> Result<Self, String> {
+        Ok(ScaledImageCache {
+            assets: ImageAssetCache::new(root)?,
+            max_scaled_bytes,
+            scaled: HashMap::new(),
+            total_scaled_bytes: 0,
+            use_clock: 0,
+        })
+    }
+
+    /// Canonical project root used by this cache.
+    pub fn root(&self) -> &Path {
+        self.assets.root()
+    }
+
+    /// Maximum scaled RGBA bytes this cache may retain.
+    pub fn max_scaled_bytes(&self) -> usize {
+        self.max_scaled_bytes
+    }
+
+    /// Number of scaled variants currently retained.
+    pub fn cached_len(&self) -> usize {
+        self.scaled.len()
+    }
+
+    /// Exact scaled RGBA bytes currently retained.
+    pub fn cached_bytes(&self) -> usize {
+        self.total_scaled_bytes
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.use_clock
+    }
+
+    fn remove_stale_source_entries(&mut self, source: &str, current_fingerprint: u64) {
+        let stale: Vec<ScaledAssetKey> = self
+            .scaled
+            .keys()
+            .filter(|key| key.source == source && key.asset_fingerprint != current_fingerprint)
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(entry) = self.scaled.remove(&key) {
+                self.total_scaled_bytes -= entry.byte_len;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self
+            .scaled
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        if let Some(entry) = self.scaled.remove(&oldest) {
+            self.total_scaled_bytes -= entry.byte_len;
+        }
+        true
+    }
+
+    /// Decode and scale a project-relative PNG, reusing an exact scaled variant.
+    ///
+    /// The returned bytes are tightly packed straight RGBA8 in row-major order
+    /// and have length `output_width * output_height * 4`. Repeated requests
+    /// for unchanged bytes and dimensions share one immutable allocation until
+    /// eviction. The output dimensions are validated before filesystem I/O or
+    /// allocation. Replacing an asset invalidates all retained scaled variants
+    /// of its old bytes, including sizes other than the current request.
+    pub fn scaled_png_cached(
+        &mut self,
+        source: &str,
+        output_width: u32,
+        output_height: u32,
+    ) -> Result<Arc<[u8]>, String> {
+        validate_project_asset_path(source)?;
+        rgba_len(output_width, output_height, "scaled output")?;
+        let path = self.assets.resolve_asset_path(source)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("asset path {source:?} read failed: {err}"))?;
+        let asset_fingerprint = scaled_asset_fingerprint(&bytes);
+        self.remove_stale_source_entries(source, asset_fingerprint);
+
+        let key = ScaledAssetKey {
+            source: source.to_string(),
+            output_width,
+            output_height,
+            asset_fingerprint,
+        };
+        let used = self.tick();
+        if let Some(entry) = self.scaled.get_mut(&key) {
+            entry.last_used = used;
+            return Ok(Arc::clone(&entry.pixels));
+        }
+
+        let frame = decode_png_rgba(&bytes)
+            .map_err(|err| format!("asset path {source:?} decode failed: {err}"))?;
+        let scaled = scale_nearest_rgba(
+            frame.bytes(),
+            frame.width(),
+            frame.height(),
+            output_width,
+            output_height,
+        )
+        .map_err(|err| format!("asset path {source:?} scale failed: {err}"))?;
+        let byte_len = scaled.len();
+        let pixels: Arc<[u8]> = Arc::from(scaled);
+
+        if byte_len <= self.max_scaled_bytes {
+            while self.total_scaled_bytes > self.max_scaled_bytes.saturating_sub(byte_len)
+                && self.evict_oldest()
+            {}
+            self.scaled.insert(
+                key,
+                ScaledAssetEntry {
+                    pixels: Arc::clone(&pixels),
+                    byte_len,
+                    last_used: used,
+                },
+            );
+            self.total_scaled_bytes += byte_len;
+        }
+        debug_assert!(self.total_scaled_bytes <= self.max_scaled_bytes);
+        Ok(pixels)
     }
 }
 
