@@ -414,7 +414,7 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
             continue;
         }
 
-        if advance > width {
+        if advance > width && (value != ' ' || !seen_non_space) {
             return Err(format!(
                 "wrap width {width} is narrower than one glyph advance {advance}"
             ));

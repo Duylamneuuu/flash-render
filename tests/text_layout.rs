@@ -146,6 +146,15 @@ fn leading_spaces_are_preserved_across_wrap_boundaries() {
 }
 
 #[test]
+fn overwide_separator_after_text_is_dropped_at_wrap() {
+    let layout = layout_text("i i", Some(3), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&layout), vec!["i", "i"]);
+    assert!(layout_text(" i", Some(3), TextAlignment::Left)
+        .expect_err("an overwide leading space must still fail")
+        .contains("narrower"));
+}
+
+#[test]
 fn unsupported_scalars_wrap_with_replacement_advances() {
     let layout = layout_text("é🙂", Some(6), TextAlignment::Left).unwrap();
     assert_eq!(texts(&layout), vec!["é", "🙂"]);
