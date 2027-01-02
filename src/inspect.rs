@@ -6,6 +6,14 @@
 //! `code`, `severity`, `node`, `path`, `frame`, then `hint`. Unknown or absent
 //! optional values are explicit JSON nulls rather than omitted fields.
 
+use crate::geometry::{FloatRect, GroupTransformContext};
+use crate::image::ImageAssetCache;
+use crate::motion::{sample, GroupTimeTransform, RepeatRange};
+use crate::scene::{Node, Scene, TextAlign};
+use crate::text::{layout_text, TextAlignment};
+use std::collections::HashSet;
+use std::path::Path;
+
 /// Current diagnostic JSON schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -254,25 +262,317 @@ impl SceneInspection {
     }
 }
 
-/// Inspect a scene JSON document and report validity plus its predicted frame count.
-///
-/// This function never panics on malformed input and never executes scene-controlled
-/// code. A valid scene has an empty diagnostics array. An invalid scene produces one
-/// error diagnostic whose path is translated from scene validation format such as
-/// `nodes[0].fill` to the stable JSONPath-like form `$.nodes[0].fill`.
-pub fn inspect_scene(input: &str) -> SceneInspection {
+/// Largest timeline inspected at every frame. Longer timelines use cue frames
+/// collected from keyframes and group timing boundaries so analysis stays bounded.
+const EXHAUSTIVE_FRAME_LIMIT: u32 = 1024;
+
+fn animated_value(
+    keys: &std::collections::BTreeMap<String, crate::scene::Keyframes>,
+    property: &str,
+    base: f64,
+    frame: u32,
+) -> f64 {
+    keys.get(property)
+        .and_then(|track| sample(track, frame).ok())
+        .unwrap_or(base)
+}
+
+fn collect_cues(nodes: &[Node], frames: u32, cues: &mut std::collections::BTreeSet<u32>) {
+    for node in nodes {
+        let (keys, repeat, offset, children) = match node {
+            Node::Rect(node) => (&node.keys, None, 0, &[][..]),
+            Node::Circle(node) => (&node.keys, None, 0, &[][..]),
+            Node::Image(node) => (&node.keys, None, 0, &[][..]),
+            Node::Text(node) => (&node.keys, None, 0, &[][..]),
+            Node::Group(node) => (
+                &node.keys,
+                node.repeat
+                    .map(|repeat| RepeatRange::new(repeat.start, repeat.end)),
+                node.offset,
+                &node.children[..],
+            ),
+        };
+        for track in keys.values() {
+            cues.extend(track.iter().map(|(frame, _)| *frame));
+        }
+        if offset > 0 {
+            if let Ok(offset) = u32::try_from(offset) {
+                if offset < frames {
+                    cues.insert(offset);
+                }
+            }
+        }
+        if let Some(repeat) = repeat.and_then(|repeat| repeat.ok()) {
+            cues.insert(repeat.start());
+            cues.insert(repeat.end().saturating_sub(1));
+        }
+        collect_cues(children, frames, cues);
+    }
+}
+
+fn candidate_frames(scene: &Scene) -> Vec<u32> {
+    if scene.frames <= EXHAUSTIVE_FRAME_LIMIT {
+        return (0..scene.frames).collect();
+    }
+    let mut cues = std::collections::BTreeSet::from([0, scene.frames - 1]);
+    collect_cues(&scene.nodes, scene.frames, &mut cues);
+    cues.into_iter()
+        .filter(|frame| *frame < scene.frames)
+        .collect()
+}
+
+fn text_shape(node: &crate::scene::TextNode, frame: u32) -> Option<FloatRect> {
+    let x = animated_value(&node.keys, "x", node.x, frame);
+    let y = animated_value(&node.keys, "y", node.y, frame);
+    let size = animated_value(&node.keys, "size", node.size, frame);
+    let explicit_width = node
+        .width
+        .map(|width| animated_value(&node.keys, "width", width, frame));
+    if explicit_width == Some(0.0) || node.text.is_empty() {
+        return FloatRect::new(x, y, 0.0, 0.0).ok();
+    }
+    let alignment = match node.align {
+        TextAlign::Left => TextAlignment::Left,
+        TextAlign::Center => TextAlignment::Center,
+        TextAlign::Right => TextAlignment::Right,
+    };
+    let wrap_width = explicit_width.map(|width| {
+        let unscaled = (width / size).floor().max(1.0);
+        if unscaled >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            unscaled as u32
+        }
+    });
+    let layout = layout_text(&node.text, wrap_width, alignment).ok()?;
+    let width = explicit_width.unwrap_or(layout.max_advance_width as f64 * size);
+    let height = layout.height as f64 * size;
+    FloatRect::new(x, y, width, height).ok()
+}
+
+fn leaf_shape(node: &Node, frame: u32) -> Option<(FloatRect, &'static str)> {
+    match node {
+        Node::Rect(node) => {
+            let x = animated_value(&node.keys, "x", node.x, frame);
+            let y = animated_value(&node.keys, "y", node.y, frame);
+            let width = animated_value(&node.keys, "width", node.width, frame);
+            let height = animated_value(&node.keys, "height", node.height, frame);
+            FloatRect::new(x, y, width, height)
+                .ok()
+                .map(|rect| (rect, "x"))
+        }
+        Node::Circle(node) => {
+            let x = animated_value(&node.keys, "x", node.x, frame);
+            let y = animated_value(&node.keys, "y", node.y, frame);
+            let radius = animated_value(&node.keys, "radius", node.radius, frame);
+            FloatRect::new(x - radius, y - radius, radius * 2.0, radius * 2.0)
+                .ok()
+                .map(|rect| (rect, "radius"))
+        }
+        Node::Image(node) => {
+            let x = animated_value(&node.keys, "x", node.x, frame);
+            let y = animated_value(&node.keys, "y", node.y, frame);
+            let width = animated_value(&node.keys, "width", node.width, frame);
+            let height = animated_value(&node.keys, "height", node.height, frame);
+            FloatRect::new(x, y, width, height)
+                .ok()
+                .map(|rect| (rect, "x"))
+        }
+        Node::Text(node) => text_shape(node, frame).map(|rect| (rect, "text")),
+        Node::Group(_) => None,
+    }
+}
+
+fn clipped_diagnostic(
+    node: &Node,
+    node_path: &str,
+    field: &str,
+    frame: u32,
+    completely: bool,
+) -> Diagnostic {
+    let hint = if completely {
+        format!(
+            "Move the node inside the canvas or adjust group timing/clip; it is completely outside the visible area at frame {frame}"
+        )
+    } else {
+        format!(
+            "Move or resize the node, or enlarge its clip; part of it is clipped at frame {frame}"
+        )
+    };
+    Diagnostic::warning(
+        codes::CLIPPED_CONTENT,
+        Some(node.id()),
+        &format!("$.{node_path}.{field}"),
+        Some(frame),
+        &hint,
+    )
+    .expect("constructed clipped-content diagnostic must be valid")
+}
+
+fn missing_asset_diagnostic(
+    node_id: &str,
+    node_path: &str,
+    source: &str,
+    frame: u32,
+) -> Diagnostic {
+    Diagnostic::error(
+        codes::MISSING_ASSET,
+        Some(node_id),
+        &format!("$.{node_path}.source"),
+        Some(frame),
+        &format!(
+            "Create the asset at project-relative path {source:?}; the image is missing at frame {frame}"
+        ),
+    )
+    .expect("constructed missing-asset diagnostic must be valid")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_nodes_at_frame(
+    nodes: &[Node],
+    context: &GroupTransformContext,
+    frame: u32,
+    report_frame: u32,
+    path_prefix: &str,
+    assets: Option<&ImageAssetCache>,
+    clipped: &mut HashSet<String>,
+    missing: &mut HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let node_path = format!("{path_prefix}[{index}]");
+        if let Node::Image(image) = node {
+            if let Some(assets) = assets {
+                if missing.insert(image.id.clone())
+                    && assets.resolve_asset_path(&image.source).is_err()
+                {
+                    diagnostics.push(missing_asset_diagnostic(
+                        &image.id,
+                        &node_path,
+                        &image.source,
+                        report_frame,
+                    ));
+                }
+            }
+        }
+        if let Some((shape, field)) = leaf_shape(node, frame) {
+            if !clipped.contains(node.id()) && !shape.is_empty() {
+                if let Ok(full_bounds) = shape.transformed_bounds(context.local_to_root()) {
+                    if let Ok(visible_bounds) = context.child_bounds(&shape) {
+                        let completely = visible_bounds.is_none();
+                        let partial = visible_bounds.is_some_and(|visible| visible != full_bounds);
+                        if completely || partial {
+                            clipped.insert(node.id().to_string());
+                            diagnostics.push(clipped_diagnostic(
+                                node,
+                                &node_path,
+                                field,
+                                report_frame,
+                                completely,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Node::Group(group) = node {
+            let x = animated_value(&group.keys, "x", group.x, frame);
+            let y = animated_value(&group.keys, "y", group.y, frame);
+            let width = animated_value(&group.keys, "width", group.width, frame);
+            let height = animated_value(&group.keys, "height", group.height, frame);
+            let Ok(group_context) =
+                context.enter_group(x, y, width, height, group.transform.as_ref())
+            else {
+                continue;
+            };
+            let time = GroupTimeTransform::new(
+                group.offset,
+                group.repeat.map(|repeat| {
+                    RepeatRange::new(repeat.start, repeat.end)
+                        .expect("scene validation rejects invalid repeat ranges")
+                }),
+            );
+            let Ok(Some(child_frame)) = time.local_frame(frame) else {
+                continue;
+            };
+            inspect_nodes_at_frame(
+                &group.children,
+                &group_context,
+                child_frame,
+                report_frame,
+                &format!("{node_path}.children"),
+                assets,
+                clipped,
+                missing,
+                diagnostics,
+            );
+        }
+    }
+}
+
+fn content_diagnostics(scene: &Scene, assets: Option<&ImageAssetCache>) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut clipped = HashSet::new();
+    let mut missing = HashSet::new();
+    for frame in candidate_frames(scene) {
+        inspect_nodes_at_frame(
+            &scene.nodes,
+            &GroupTransformContext::root(scene.width, scene.height),
+            frame,
+            frame,
+            "nodes",
+            assets,
+            &mut clipped,
+            &mut missing,
+            &mut diagnostics,
+        );
+    }
+    diagnostics
+}
+
+fn inspect_scene_inner(input: &str, root: Option<&Path>) -> Result<SceneInspection, String> {
     match crate::scene::parse(input) {
-        Ok(scene) => SceneInspection {
-            valid: true,
-            predicted_frames: Some(scene.frames),
-            diagnostics: Vec::new(),
-        },
-        Err(error) => SceneInspection {
+        Ok(scene) => {
+            let assets = root.map(ImageAssetCache::new).transpose()?;
+            Ok(SceneInspection {
+                valid: true,
+                predicted_frames: Some(scene.frames),
+                diagnostics: content_diagnostics(&scene, assets.as_ref()),
+            })
+        }
+        Err(error) => Ok(SceneInspection {
             valid: false,
             predicted_frames: None,
             diagnostics: vec![scene_error_diagnostic(&error)],
-        },
+        }),
     }
+}
+
+/// Inspect a scene JSON document and report validity, predicted frame count and
+/// bounded content lint diagnostics.
+///
+/// This function never panics on malformed input and never executes scene-controlled
+/// code. Clipped or completely hidden content is reported with the first inspected
+/// frame index where the condition is observed. Asset existence requires a project
+/// root, so this filesystem-independent entry point performs geometry and timing
+/// diagnostics but does not emit missing-file diagnostics. Timelines up to 1024
+/// frames are inspected exhaustively; longer timelines use keyframe and group-timing
+/// cue frames to keep inspection bounded.
+pub fn inspect_scene(input: &str) -> SceneInspection {
+    inspect_scene_inner(input, None).expect("filesystem-independent scene inspection cannot fail")
+}
+
+/// Inspect a scene using a project root for image asset existence checks.
+///
+/// Image sources remain project-relative and are canonicalized by the image lane.
+/// A missing or unreachable asset produces a `missing-asset` error diagnostic at
+/// the first active inspected frame. Errors creating the project-root cache are
+/// returned to the caller rather than being represented as scene validation errors.
+pub fn inspect_scene_in_project(
+    input: &str,
+    root: impl AsRef<Path>,
+) -> Result<SceneInspection, String> {
+    inspect_scene_inner(input, Some(root.as_ref()))
 }
 
 /// Convenience wrapper returning the stable serialized scene inspection report.
