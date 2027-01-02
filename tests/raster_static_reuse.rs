@@ -37,7 +37,7 @@ fn moving_overlap_scene() -> String {
 fn reuse_matches_disabled_frame_hashes_for_moving_overlapping_nodes() {
     let input = moving_overlap_scene();
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
     assert_eq!(reuse.reused_layer_count(), 2);
 
     for index in 0..4 {
@@ -60,7 +60,7 @@ fn reuse_matches_disabled_frame_hashes_for_moving_overlapping_nodes() {
 fn dynamic_edits_after_the_static_prefix_do_not_invalidate_reuse() {
     let input = moving_overlap_scene();
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
     let changed_dynamic = parse(&input.replace("#00FF00E0", "#FFFF00E0")).unwrap();
 
     for index in 0..4 {
@@ -76,7 +76,7 @@ fn dynamic_edits_after_the_static_prefix_do_not_invalidate_reuse() {
 fn changed_static_prefix_or_settings_error_instead_of_emitting_stale_pixels() {
     let input = moving_overlap_scene();
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
 
     let changed_static = parse(&input.replace("#804020", "#804021")).unwrap();
     let err = reuse
@@ -119,7 +119,7 @@ fn first_time_dependent_layer_stops_conservative_static_prefix() {
         2,
     ))
     .unwrap();
-    let reuse = StaticBackgroundRenderer::new(&delayed_group).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&delayed_group).unwrap();
     assert_eq!(reuse.reused_layer_count(), 0);
     for index in 0..2 {
         assert_eq!(
@@ -168,7 +168,7 @@ fn skipped_static_images_do_not_become_reuse_inputs() {
         2,
     );
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
     assert_eq!(reuse.reused_layer_count(), 3);
     for index in 0..2 {
         assert_eq!(
@@ -186,7 +186,7 @@ fn dynamic_error_paths_keep_original_root_indexes() {
         2,
     );
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
     let err = reuse
         .render_frame(&scene, 0)
         .expect_err("missing dynamic image must fail");
@@ -249,14 +249,11 @@ fn static_image_prefix_uses_assets_once_and_matches_uncached_frames() {
     let scene = parse(&input).unwrap();
 
     assert!(StaticBackgroundRenderer::new(&scene).is_err());
-    let reuse = StaticBackgroundRenderer::with_assets(&scene, &mut cache).unwrap();
+    let mut reuse = StaticBackgroundRenderer::with_asset_root(&scene, &root).unwrap();
     assert_eq!(reuse.reused_layer_count(), 1);
     for index in 0..2 {
         assert_eq!(
-            reuse
-                .render_frame_with_assets(&scene, index, &mut cache)
-                .unwrap()
-                .bytes(),
+            reuse.render_frame(&scene, index).unwrap().bytes(),
             render_frame_with_assets(&scene, index, &mut cache)
                 .unwrap()
                 .bytes(),
@@ -266,7 +263,7 @@ fn static_image_prefix_uses_assets_once_and_matches_uncached_frames() {
 
     fs::write(root.join("assets/sprite.png"), encode_replacement_sprite()).unwrap();
     let err = reuse
-        .render_frame_with_assets(&scene, 0, &mut cache)
+        .render_frame(&scene, 0)
         .expect_err("replacing a cached static asset must invalidate reuse");
     assert!(
         err.contains("asset bytes changed"),
@@ -296,10 +293,8 @@ fn static_image_snapshot_uses_current_bytes_instead_of_stale_caller_cache() {
     fs::write(root.join("assets/sprite.png"), encode_replacement_sprite()).unwrap();
 
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::with_assets(&scene, &mut stale_cache).unwrap();
-    let reused = reuse
-        .render_frame_with_assets(&scene, 0, &mut stale_cache)
-        .unwrap();
+    let mut reuse = StaticBackgroundRenderer::with_asset_root(&scene, &root).unwrap();
+    let reused = reuse.render_frame(&scene, 0).unwrap();
 
     let mut current_cache = ImageAssetCache::new(&root).unwrap();
     let current = render_frame_with_assets(&scene, 0, &mut current_cache).unwrap();
@@ -315,7 +310,7 @@ fn static_image_snapshot_uses_current_bytes_instead_of_stale_caller_cache() {
 }
 
 #[test]
-fn shared_static_source_does_not_bypass_unrelated_cached_images() {
+fn unrelated_images_are_stable_in_renderer_cache_after_first_decode() {
     let input = scene_json(
         r##"{"id":"sprite-back","kind":"image","x":1,"y":1,"width":4,"height":2,"source":"assets/sprite.png"},
             {"id":"sprite-front","kind":"image","x":0,"y":3,"width":3,"height":2,"source":"assets/sprite.png","keys":{"x":[[0,0],[1,1]]}},
@@ -325,23 +320,15 @@ fn shared_static_source_does_not_bypass_unrelated_cached_images() {
     let root = project_root();
     fs::write(root.join("assets/sprite.png"), sprite_2x1()).unwrap();
     fs::write(root.join("assets/unrelated.png"), sprite_2x1()).unwrap();
-    let mut cache = ImageAssetCache::new(&root).unwrap();
-    cache
-        .decode_png_cached("assets/unrelated.png")
-        .expect("warm unrelated cache entry");
     fs::write(root.join("assets/sprite.png"), encode_replacement_sprite()).unwrap();
 
     let scene = parse(&input).unwrap();
-    let reuse = StaticBackgroundRenderer::with_assets(&scene, &mut cache).unwrap();
-    let before = reuse
-        .render_frame_with_assets(&scene, 0, &mut cache)
-        .unwrap()
-        .bytes()
-        .to_vec();
+    let mut reuse = StaticBackgroundRenderer::with_asset_root(&scene, &root).unwrap();
+    let before = reuse.render_frame(&scene, 0).unwrap().bytes().to_vec();
     fs::remove_file(root.join("assets/unrelated.png")).unwrap();
     let after = reuse
-        .render_frame_with_assets(&scene, 0, &mut cache)
-        .expect("unrelated cached image must remain usable after deletion")
+        .render_frame(&scene, 0)
+        .expect("renderer-cached unrelated image must remain usable after deletion")
         .bytes()
         .to_vec();
     assert_eq!(after, before);
@@ -349,10 +336,42 @@ fn shared_static_source_does_not_bypass_unrelated_cached_images() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn symlink_alias_to_static_source_uses_current_generation() {
+    let input = scene_json(
+        r##"{"id":"sprite-back","kind":"image","x":1,"y":1,"width":4,"height":2,"source":"assets/target.png"},
+            {"id":"sprite-front","kind":"image","x":0,"y":3,"width":3,"height":2,"source":"assets/target.png","keys":{"x":[[0,0],[1,1]]}},
+            {"id":"sprite-alias","kind":"image","x":5,"y":3,"width":3,"height":2,"source":"assets/alias.png"}"##,
+        2,
+    );
+    let root = project_root();
+    fs::write(root.join("assets/target.png"), sprite_2x1()).unwrap();
+    std::os::unix::fs::symlink("target.png", root.join("assets/alias.png")).unwrap();
+    let mut cache = ImageAssetCache::new(&root).unwrap();
+    cache
+        .decode_png_cached("assets/alias.png")
+        .expect("warm alias cache entry");
+    fs::write(root.join("assets/target.png"), encode_replacement_sprite()).unwrap();
+
+    let scene = parse(&input).unwrap();
+    let mut reuse = StaticBackgroundRenderer::with_asset_root(&scene, &root).unwrap();
+    let reused = reuse.render_frame(&scene, 0).unwrap();
+    let mut current_cache = ImageAssetCache::new(&root).unwrap();
+    let current = render_frame_with_assets(&scene, 0, &mut current_cache).unwrap();
+    assert_eq!(
+        reused.bytes(),
+        current.bytes(),
+        "symlink alias must not retain the older cached generation"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn invalid_frame_indexes_are_rejected_before_reuse() {
     let scene = parse(&moving_overlap_scene()).unwrap();
-    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let mut reuse = StaticBackgroundRenderer::new(&scene).unwrap();
     let err = reuse
         .render_frame(&scene, 4)
         .expect_err("frame outside the scene must fail");
