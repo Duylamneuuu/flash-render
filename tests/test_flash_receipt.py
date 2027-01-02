@@ -74,14 +74,28 @@ class Receipts(unittest.TestCase):
         self.assertEqual("BLOCK", self.decide(block, good))
         self.assertNotEqual("PASS", self.decide(dict(block, body=block["body"].replace("BLOCK", "PASS"))))
 
-    def test_feedback_never_grants_owner_approval(self):
+    def test_signed_fallback_only_without_native_review(self):
         import flash_cloud
         owner = dict(user=dict(id=r.RELAY), state="APPROVED", commit_id=self.head,
                      body=f"FLASH independent review: {self.head}\nReviewed")
         def ready(*rows):
             with patch("flash_cloud.time.time", return_value=self.now):
                 return flash_cloud.review_ready(rows, [], self.head, self.base, 145)
-        self.assertFalse(ready(self.comment()))
+        good = self.comment()
+        self.assertTrue(ready(good))
+        self.assertFalse(ready())
+        self.assertFalse(ready(self.comment("PROBE")))
+        self.assertFalse(ready(self.comment(stamp=self.now - r.LIFETIME - 1)))
+        self.assertFalse(ready(good, self.comment("BLOCK")))
+        self.assertFalse(ready(dict(good, user=dict(id=42))))
+        self.assertFalse(ready(dict(good, body=good["body"][:-1])))
+        self.assertFalse(ready(good, dict(good, state="DISMISSED")))
+        self.assertFalse(ready(good, dict(good, body="hold")))
+        self.assertFalse(ready(good, dict(good, user=dict(id=flash_cloud.REVIEWER), body="")))
+        with patch("flash_cloud.time.time", return_value=self.now):
+            for status in ([], [dict(context="Devin Review", state="pending")]):
+                base = self.head if not status else self.base
+                self.assertFalse(flash_cloud.review_ready([good], status, self.head, base, 145))
         self.assertTrue(ready(owner))
         self.assertFalse(ready(self.comment("BLOCK"), owner))
         self.assertFalse(ready(owner, self.comment("BLOCK")))
