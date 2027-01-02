@@ -133,11 +133,45 @@ fn unsupported_animated_property_paths_preserve_punctuation() {
 }
 
 #[test]
-fn only_real_width_height_pixel_limit_uses_aggregate_root_path() {
-    let input = scene_with_dimensions(4096, 4097);
-    let inspection = inspect_scene(&input);
+fn real_axis_and_pixel_limits_are_resource_limits() {
+    for (width, height, expected_path, expected_text) in [
+        (8193, 1, "$.width", "scene width"),
+        (1, 8193, "$.height", "scene height"),
+        (4096, 4097, "$", "scene pixels"),
+    ] {
+        let input = scene_with_dimensions(width, height);
+        let inspection = inspect_scene(&input);
+        let diagnostic = &inspection.diagnostics()[0];
+        assert_eq!(diagnostic.code(), codes::RESOURCE_LIMIT, "{width}x{height}");
+        assert_eq!(diagnostic.path(), expected_path, "{width}x{height}");
+        assert!(
+            diagnostic.hint().contains(expected_text),
+            "{width}x{height}: {}",
+            diagnostic.hint()
+        );
+    }
+}
+
+#[test]
+fn exceeds_maximum_text_in_user_values_stays_invalid_field() {
+    let malicious_kind =
+        valid_scene().replace(r#""kind":"rect""#, r#""kind":"bad exceeds maximum""#);
+    let inspection = inspect_scene(&malicious_kind);
     let diagnostic = &inspection.diagnostics()[0];
-    assert_eq!(diagnostic.code(), codes::RESOURCE_LIMIT);
-    assert_eq!(diagnostic.path(), "$");
-    assert!(diagnostic.hint().contains("scene pixels"));
+    assert_eq!(diagnostic.code(), codes::INVALID_FIELD);
+    assert_eq!(diagnostic.path(), "$.nodes[0].kind");
+
+    let duplicate_id = r##"{
+      "version": 1, "width": 160, "height": 90, "fps": 24, "frames": 24,
+      "background": "#0E1420",
+      "nodes": [
+        {"id":"dup exceeds maximum","kind":"rect","x":0,"y":0,"width":1,"height":1,"fill":"#FFFFFF"},
+        {"id":"dup exceeds maximum","kind":"rect","x":0,"y":0,"width":1,"height":1,"fill":"#FFFFFF"}
+      ]
+    }"##;
+    let inspection = inspect_scene(duplicate_id);
+    let diagnostic = &inspection.diagnostics()[0];
+    assert_eq!(diagnostic.code(), codes::INVALID_FIELD);
+    assert_eq!(diagnostic.path(), "$.nodes[1].id");
+    assert!(diagnostic.hint().contains("duplicate node id"));
 }

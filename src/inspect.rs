@@ -287,7 +287,7 @@ fn scene_error_diagnostic(error: &str) -> Diagnostic {
         codes::INVALID_FIELD
     } else if matches!(field, "scene" | "scene json" | "version") {
         codes::INVALID_SCENE
-    } else if detail.contains("exceeds maximum") {
+    } else if is_scene_resource_limit(field, detail) {
         codes::RESOURCE_LIMIT
     } else {
         codes::INVALID_FIELD
@@ -304,6 +304,16 @@ fn scene_error_diagnostic(error: &str) -> Diagnostic {
     };
     Diagnostic::error(code, None, &path, None, &hint)
         .expect("scene validation errors must map to stable diagnostics")
+}
+
+fn is_scene_resource_limit(field: &str, detail: &str) -> bool {
+    let prefix = match field {
+        "width" => "scene width ",
+        "height" => "scene height ",
+        "width,height" => "scene pixels ",
+        _ => return false,
+    };
+    detail.starts_with(prefix) && detail.contains(" exceeds maximum ")
 }
 
 fn split_scene_error(error: &str) -> (&str, &str) {
@@ -329,7 +339,7 @@ fn scene_error_path(field: &str, detail: &str) -> String {
     } else if field.is_empty()
         || field == "scene"
         || field == "scene json"
-        || (field == "width,height" && detail.starts_with("scene pixels"))
+        || (field == "width,height" && is_scene_resource_limit(field, detail))
     {
         "$".to_string()
     } else {
