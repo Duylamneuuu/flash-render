@@ -4,7 +4,7 @@ use flash_render::color::parse_hex;
 use flash_render::geometry::Rect;
 use flash_render::motion::{sample, snap_rect_origin, snap_rect_origin_track};
 use flash_render::raster::rectangle_spans;
-use flash_render::scene::{parse, Node, RectNode, Scene};
+use flash_render::scene::{parse, RectNode, Scene};
 
 struct Fixture {
     name: &'static str,
@@ -144,7 +144,9 @@ fn render_reference_frame(scene: &Scene, frame: u32) -> Result<Frame, String> {
     );
 
     for node in &scene.nodes {
-        let Node::Rect(rect_node) = node;
+        let Some(rect_node) = node.as_rect() else {
+            return Err("bench fixtures only contain rectangle nodes".to_string());
+        };
         let rect = Rect {
             x: origin(rect_node, "x", rect_node.x, frame)?,
             y: origin(rect_node, "y", rect_node.y, frame)?,
@@ -204,9 +206,7 @@ fn every_fixture_is_a_valid_v1_scene_with_the_intended_shape() {
         let animated = scene
             .nodes
             .iter()
-            .filter(|node| match node {
-                Node::Rect(rect) => !rect.keys.is_empty(),
-            })
+            .filter(|node| node.as_rect().is_some_and(|rect| !rect.keys.is_empty()))
             .count();
         assert_eq!(
             animated, fixture.animated_nodes,
