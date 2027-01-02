@@ -593,25 +593,6 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
 }
 
 fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
-    let remove_video_on_error = args
-        .output
-        .as_ref()
-        .is_some_and(|output| fs::symlink_metadata(output).is_err());
-    let video_output = args.output.clone();
-    match run_render_inner(args) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if remove_video_on_error {
-                if let Some(output) = video_output {
-                    let _ = fs::remove_file(output);
-                }
-            }
-            Err(error)
-        }
-    }
-}
-
-fn run_render_inner(args: RenderArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
     if let Some(output) = args.output.as_ref() {
@@ -630,20 +611,12 @@ fn run_render_inner(args: RenderArgs) -> Result<(), RunFailure> {
         .as_ref()
         .map(|path| png_sequence_export(&document, path, args.output.as_ref()))
         .transpose()?;
-    let asset_root = asset_cache(&args.scene, args.asset_root.as_ref())?
-        .root()
-        .to_path_buf();
+    let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
     let mut encoder = export
         .map(encode::FFmpegEncoder::spawn)
         .transpose()
         .map_err(|error| runtime(format!("error: failed to start ffmpeg: {error}")))?;
     for index in 0..document.frames {
-        let mut assets = ImageAssetCache::new(&asset_root).map_err(|error| {
-            runtime(format!(
-                "error: invalid asset root {}: {error}",
-                asset_root.display()
-            ))
-        })?;
         let frame = render_document_frame(&document, index, &mut assets)?;
         if let Some(encoder) = encoder.as_mut() {
             encoder.write_frame(frame.bytes()).map_err(|error| {

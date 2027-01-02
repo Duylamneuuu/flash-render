@@ -268,35 +268,3 @@ fn sequence_video_collisions_are_rejected_before_export() {
     assert_eq!(fs::read(&occupied).unwrap(), b"not a sequence directory");
     let _ = fs::remove_dir_all(root);
 }
-
-#[test]
-fn delayed_sprite_failure_removes_incomplete_video_for_retry() {
-    let root = test_root("incomplete-video");
-    let scene_path = root.join("delayed missing.json");
-    fs::write(
-        &scene_path,
-        r##"{"version":1,"width":4,"height":4,"fps":24,"frames":2,"background":"#0000FF",
-             "nodes":[{"id":"delayed","kind":"group","x":0,"y":0,"width":2,"height":2,"offset":1,
-             "children":[{"id":"sprite","kind":"image","x":0,"y":0,"width":2,"height":2,
-             "source":"assets/missing.png"}]}]}"##,
-    )
-    .unwrap();
-    let video = root.join("retry output.mp4");
-
-    let result = run_flash(&[
-        "render",
-        scene_path.to_str().unwrap(),
-        "-o",
-        video.to_str().unwrap(),
-        "--asset-root",
-        root.to_str().unwrap(),
-    ]);
-
-    assert_eq!(result.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("failed to render frame 1"));
-    assert!(
-        !video.exists(),
-        "incomplete video must not block fixing the asset and retrying"
-    );
-    let _ = fs::remove_dir_all(root);
-}
