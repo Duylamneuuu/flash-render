@@ -1,0 +1,18 @@
+# Original deterministic release fixtures for the image lane.
+# decode: kind name color_type width height encoded_payload_hex expected_rgba_hex
+# scale: kind name source_width source_height output_width output_height source_rgba_hex expected_scaled_rgba_hex
+# preview: kind name source_width source_height max_width max_height source_rgba_hex expected_width expected_height expected_preview_rgba_hex
+# resource-png: kind name png_hex required_error_term_a required_error_term_b
+decode	rgba-alpha	rgba	2	1	ff0000800000ff00	ff0000800000ff00
+decode	rgb-opaque	rgb	1	1	010203	010203ff
+decode	grayscale-opaque	grayscale	1	1	2a	2a2a2aff
+decode	grayscale-alpha	grayscale-alpha	1	1	0721	07070721
+scale	nearest-upscale-corners	2	2	4	4	ff0000ff00ff00ff0000ffffffffffff	ff0000ffff0000ff00ff00ff00ff00ffff0000ffff0000ff00ff00ff00ff00ff0000ffff0000ffffffffffffffffffff0000ffff0000ffffffffffffffffffff
+scale	nearest-downscale-centers	4	4	2	2	000000ff010000ff020000ff030000ff000100ff010100ff020100ff030100ff000200ff010200ff020200ff030200ff000300ff010300ff020300ff030300ff	010100ff030100ff010300ff030300ff
+scale	hidden-rgb-nearest-copy	1	1	2	2	7b050900	7b0509007b0509007b0509007b050900
+preview	identity-hidden-rgb	1	1	1	1	7b050900	1	1	7b050900
+preview	filtered-alpha-rounds-to-zero	3	1	1	1	ff0000010000000000000000	1	1	00000000
+preview	checkerboard-exact-midgray	4	4	2	2	000000ffffffffff000000ffffffffffffffffff000000ffffffffff000000ff000000ffffffffff000000ffffffffffffffffff000000ffffffffff000000ff	2	2	808080ff808080ff808080ff808080ff
+preview	premultiplied-transparent-edge	2	2	1	1	ff0000ff00ff0000ff0000ff00ff0000	1	1	ff000080
+resource-png	width-axis	89504e470d0a1a0a0000000d494844520000200100000001080600000099894b5e000000084944415478da0300000000016fddc9910000000049454e44ae426082	png	width
+resource-png	pixel-count	89504e470d0a1a0a0000000d494844520000100000001001080600000039fff7b2000000084944415478da0300000000016fddc9910000000049454e44ae426082	png	pixels
