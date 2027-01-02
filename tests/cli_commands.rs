@@ -39,7 +39,6 @@ fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
 fn frame_command_runs_demo_to_a_png_with_exact_probe_pixel() {
     let root = test_root("frame");
     let output = root.join("frame 12.png");
-    fs::write(&output, b"previous complete image").unwrap();
     let output_text = output.to_str().unwrap();
     let result = run_flash(&["frame", &demo_scene(), "--at", "12", "-o", output_text]);
 
@@ -149,6 +148,46 @@ fn bad_input_and_invalid_arguments_exit_with_status_two() {
     assert_eq!(non_mp4.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&non_mp4.stderr).contains(".mp4 extension"));
     assert!(!mov_output.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn existing_and_symlink_png_outputs_are_not_replaced() {
+    let root = test_root("existing-output");
+    let output = root.join("existing.png");
+    fs::write(&output, b"previous complete image").unwrap();
+    let result = run_flash(&[
+        "frame",
+        &demo_scene(),
+        "--at",
+        "0",
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"previous complete image");
+
+    #[cfg(unix)]
+    {
+        let target = root.join("target.png");
+        let link = root.join("linked.png");
+        fs::write(&target, b"target image").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let result = run_flash(&[
+            "frame",
+            &demo_scene(),
+            "--at",
+            "0",
+            "-o",
+            link.to_str().unwrap(),
+        ]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target image");
+    }
     let _ = fs::remove_dir_all(root);
 }
 

@@ -542,6 +542,15 @@ fn validate_mp4_output_path(path: &Path) -> Result<(), RunFailure> {
 static PNG_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn write_png_frame(frame: &crate::canvas::Frame, output: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(output) {
+        Ok(_) => {
+            return Err(
+                "output already exists; remove it before exporting a replacement".to_string(),
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("output metadata failed: {error}")),
+    }
     for _ in 0..100 {
         let sequence = PNG_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let staged = staged_png_path(output, sequence)?;
