@@ -22,15 +22,15 @@ pub const INVALID_ARGUMENTS_EXIT_CODE: u8 = 2;
 pub const HELP_TEXT: &str = "flash — CPU motion graphics renderer\n\
 \n\
 Usage:\n\
-  flash render <scene> -o <file> [--png-sequence <dir>] [--asset-root <dir>]\n\
+  flash render <scene> [-o <file.mp4>] [--png-sequence <dir>] [--asset-root <dir>]\n\
   flash frame <scene> --at <index> -o <file> [--asset-root <dir>]\n\
   flash inspect <scene> [--json] [--asset-root <dir>]\n\
 \n\
 Options:\n\
-  -o, --output <file>  Output file for render or frame.\n\
+  -o, --output <file>  Output file for render video or frame image.\n\
       --at <index>     Zero-based frame index for frame.\n\
       --json           Emit machine-readable inspect JSON.\n\
-      --png-sequence <dir>  Also export every rendered frame as a PNG sequence.\n\
+      --png-sequence <dir>  Export every rendered frame as a PNG sequence.\n\
       --asset-root <dir>    Root for project-relative image assets (default: scene directory).\n\
   -h, --help           Show this help.\n";
 
@@ -59,8 +59,8 @@ pub enum Command {
 pub struct RenderArgs {
     /// Scene JSON path.
     pub scene: PathBuf,
-    /// Output video path.
-    pub output: PathBuf,
+    /// Optional output video path.
+    pub output: Option<PathBuf>,
     /// Optional final PNG sequence directory.
     pub png_sequence: Option<PathBuf>,
     /// Optional explicit project asset root.
@@ -175,11 +175,14 @@ fn parse_render(args: &[String]) -> Result<Option<RenderArgs>, ParseError> {
     let Some(parsed) = parse_render_like(args, "render", false)? else {
         return Ok(None);
     };
+    if parsed.output.is_none() && parsed.png_sequence.is_none() {
+        return Err(ParseError::new(
+            "error: render command requires -o <file> or --png-sequence <dir>",
+        ));
+    }
     Ok(Some(RenderArgs {
         scene: parsed.scene,
-        output: parsed
-            .output
-            .ok_or_else(|| ParseError::new("error: render command requires -o <file>"))?,
+        output: parsed.output,
         png_sequence: parsed.png_sequence,
         asset_root: parsed.asset_root,
     }))
@@ -592,23 +595,34 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
 fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
-    validate_mp4_output_path(&args.output)?;
-    let export =
-        encode::RawVideoExport::new(document.width, document.height, document.fps, &args.output)
-            .map_err(|error| invalid(format!("error: {error}")))?;
+    if let Some(output) = args.output.as_ref() {
+        validate_mp4_output_path(output)?;
+    }
+    let export = args
+        .output
+        .as_ref()
+        .map(|output| {
+            encode::RawVideoExport::new(document.width, document.height, document.fps, output)
+                .map_err(|error| invalid(format!("error: {error}")))
+        })
+        .transpose()?;
     let mut sequence = args
         .png_sequence
         .as_ref()
         .map(|path| png_sequence_export(&document, path))
         .transpose()?;
     let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
-    let mut encoder = encode::FFmpegEncoder::spawn(export)
+    let mut encoder = export
+        .map(encode::FFmpegEncoder::spawn)
+        .transpose()
         .map_err(|error| runtime(format!("error: failed to start ffmpeg: {error}")))?;
     for index in 0..document.frames {
         let frame = render_document_frame(&document, index, &mut assets)?;
-        encoder
-            .write_frame(frame.bytes())
-            .map_err(|error| runtime(format!("error: failed to stream frame {index}: {error}")))?;
+        if let Some(encoder) = encoder.as_mut() {
+            encoder.write_frame(frame.bytes()).map_err(|error| {
+                runtime(format!("error: failed to stream frame {index}: {error}"))
+            })?;
+        }
         if let Some(sequence) = sequence.as_mut() {
             sequence.write_frame(frame.bytes()).map_err(|error| {
                 runtime(format!(
@@ -617,22 +631,26 @@ fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
             })?;
         }
     }
-    encoder
-        .finish()
-        .map_err(|error| runtime(format!("error: ffmpeg export failed: {error}")))?;
-    encode::verify_playable_video(
-        &args.output,
-        document.width,
-        document.height,
-        document.fps,
-        document.frames,
-    )
-    .map_err(|error| {
-        runtime(format!(
-            "error: exported video {} is not playable as expected: {error}",
-            args.output.display()
-        ))
-    })?;
+    if let Some(encoder) = encoder {
+        encoder
+            .finish()
+            .map_err(|error| runtime(format!("error: ffmpeg export failed: {error}")))?;
+    }
+    if let Some(output) = args.output.as_ref() {
+        encode::verify_playable_video(
+            output,
+            document.width,
+            document.height,
+            document.fps,
+            document.frames,
+        )
+        .map_err(|error| {
+            runtime(format!(
+                "error: exported video {} is not playable as expected: {error}",
+                output.display()
+            ))
+        })?;
+    }
     if let Some(sequence) = sequence {
         sequence
             .finish()
@@ -645,6 +663,12 @@ fn png_sequence_export(
     document: &scene::Scene,
     path: &Path,
 ) -> Result<encode::PngSequenceExport, RunFailure> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(invalid(format!(
+            "error: png sequence output {} already exists; refusing to overwrite",
+            path.display()
+        )));
+    }
     let name = path.file_name().ok_or_else(|| {
         invalid(format!(
             "error: png sequence output {} must include a directory name",
@@ -683,16 +707,17 @@ fn run_inspect(args: InspectArgs) -> Result<(), RunFailure> {
     })?;
     if args.json {
         println!("{}", inspection.to_json());
-    } else if inspection.valid() {
-        println!(
-            "scene valid: predicted_frames={}",
-            inspection.predicted_frames().unwrap_or(0)
-        );
     }
     let blocking = inspection
         .diagnostics()
         .iter()
         .find(|diagnostic| diagnostic.severity().blocks_output());
+    if !args.json && inspection.valid() && blocking.is_none() {
+        println!(
+            "scene valid: predicted_frames={}",
+            inspection.predicted_frames().unwrap_or(0)
+        );
+    }
     if inspection.valid() && blocking.is_none() {
         Ok(())
     } else if args.json {

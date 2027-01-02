@@ -90,9 +90,9 @@ fn render_exports_sequence_and_assets_with_spaced_layered_paths() {
         let frame_path = sequence.join(format!("frame-{index:06}.png"));
         let (width, height, bytes) = decode_png(&frame_path);
         assert_eq!((width, height), (4, 4));
-        let sprite = (0 * 4 + 1) * 4;
+        let sprite = 4;
         assert_eq!(&bytes[sprite..sprite + 4], &[255, 0, 0, 255]);
-        let cover = (0 * 4 + 3) * 4;
+        let cover = 12;
         assert_eq!(&bytes[cover..cover + 4], &[0, 255, 0, 255]);
     }
     let _ = fs::remove_dir_all(root);
@@ -158,5 +158,76 @@ fn bad_asset_root_and_bad_sequence_name_are_invalid_input() {
     assert_eq!(bad_sequence.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_sequence.stderr).contains("png sequence name"));
     assert!(!video.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn existing_sequence_output_is_rejected_before_video_encoding() {
+    let root = test_root("existing-sequence");
+    fs::create_dir_all(root.join("assets")).unwrap();
+    write_red_png(&root.join("assets/red pixel.png"));
+    let scene_path = root.join("scene.json");
+    fs::write(&scene_path, layered_scene()).unwrap();
+    let video = root.join("out.mp4");
+    let sequence = root.join("frames");
+    fs::create_dir(&sequence).unwrap();
+
+    let result = run_flash(&[
+        "render",
+        scene_path.to_str().unwrap(),
+        "-o",
+        video.to_str().unwrap(),
+        "--png-sequence",
+        sequence.to_str().unwrap(),
+    ]);
+
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("already exists"));
+    assert!(!video.exists());
+    assert!(sequence.read_dir().unwrap().next().is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn sequence_only_export_preserves_alpha_and_allows_odd_dimensions() {
+    let root = test_root("sequence-only");
+    fs::create_dir_all(root.join("assets")).unwrap();
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 128]).unwrap();
+    }
+    fs::write(root.join("assets/red pixel.png"), encoded).unwrap();
+    let scene_path = root.join("alpha scene.json");
+    fs::write(
+        &scene_path,
+        r##"{"version":1,"width":3,"height":3,"fps":24,"frames":1,"background":"#00000000",
+             "nodes":[{"id":"sprite","kind":"image","x":1,"y":1,"width":1,"height":1,
+             "source":"assets/red pixel.png"}]}"##,
+    )
+    .unwrap();
+    let sequence = root.join("alpha frames");
+
+    let result = run_flash(&[
+        "render",
+        scene_path.to_str().unwrap(),
+        "--png-sequence",
+        sequence.to_str().unwrap(),
+    ]);
+
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (width, height, bytes) = decode_png(&sequence.join("frame-000000.png"));
+    assert_eq!((width, height), (3, 3));
+    let center = (3 + 1) * 4;
+    assert_eq!(&bytes[center..center + 4], &[255, 0, 0, 128]);
+    assert!(!root.join("alpha scene.mp4").exists());
     let _ = fs::remove_dir_all(root);
 }

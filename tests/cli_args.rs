@@ -4,15 +4,15 @@ use std::path::PathBuf;
 const EXPECTED_HELP: &str = "flash — CPU motion graphics renderer\n\
 \n\
 Usage:\n\
-  flash render <scene> -o <file> [--png-sequence <dir>] [--asset-root <dir>]\n\
+  flash render <scene> [-o <file.mp4>] [--png-sequence <dir>] [--asset-root <dir>]\n\
   flash frame <scene> --at <index> -o <file> [--asset-root <dir>]\n\
   flash inspect <scene> [--json] [--asset-root <dir>]\n\
 \n\
 Options:\n\
-  -o, --output <file>  Output file for render or frame.\n\
+  -o, --output <file>  Output file for render video or frame image.\n\
       --at <index>     Zero-based frame index for frame.\n\
       --json           Emit machine-readable inspect JSON.\n\
-      --png-sequence <dir>  Also export every rendered frame as a PNG sequence.\n\
+      --png-sequence <dir>  Export every rendered frame as a PNG sequence.\n\
       --asset-root <dir>    Root for project-relative image assets (default: scene directory).\n\
   -h, --help           Show this help.\n";
 
@@ -38,7 +38,7 @@ fn parses_render_frame_and_inspect_target_commands() {
         parse(["render", "scene with spaces.json", "-o", "out file.mp4"]).unwrap(),
         ParsedInvocation::Command(Command::Render(RenderArgs {
             scene: PathBuf::from("scene with spaces.json"),
-            output: PathBuf::from("out file.mp4"),
+            output: Some(PathBuf::from("out file.mp4")),
             png_sequence: None,
             asset_root: None,
         }))
@@ -142,7 +142,7 @@ fn missing_and_duplicate_required_options_are_rejected() {
     );
     assert_eq!(
         error(&["render", "scene.json"]),
-        "error: render command requires -o <file>"
+        "error: render command requires -o <file> or --png-sequence <dir>"
     );
     assert_eq!(
         error(&[
@@ -187,7 +187,7 @@ fn help_like_paths_after_end_of_options_are_literal() {
         parse(["render", "scene.json", "--output=--help"]).unwrap(),
         ParsedInvocation::Command(Command::Render(RenderArgs {
             scene: PathBuf::from("scene.json"),
-            output: PathBuf::from("--help"),
+            output: Some(PathBuf::from("--help")),
             png_sequence: None,
             asset_root: None,
         }))
@@ -250,7 +250,7 @@ fn parses_png_sequence_and_asset_root_options() {
         .unwrap(),
         ParsedInvocation::Command(Command::Render(RenderArgs {
             scene: PathBuf::from("scene.json"),
-            output: PathBuf::from("out.mp4"),
+            output: Some(PathBuf::from("out.mp4")),
             png_sequence: Some(PathBuf::from("sequence output")),
             asset_root: Some(PathBuf::from("project root")),
         }))
