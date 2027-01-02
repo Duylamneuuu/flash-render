@@ -63,3 +63,69 @@ class Cloud(unittest.TestCase):
         self.assertFalse(f.owner_review([owner], [self.status], "tip"))
         self.assertFalse(f.owner_review([owner, self.review], [], "tip"))
         self.assertFalse(f.owner_review([owner, dict(owner, state="CHANGES_REQUESTED")], [], "tip"))
+
+    def test_review_signal(self):
+        run = dict(event="pull_request_review", head_repository=dict(id=1518313507),
+                   path=".github/workflows/flash-review.yml", conclusion="success")
+        self.assertTrue(f.review_wakeup(run))
+        self.assertFalse(f.submitted(run))
+        for bad in [dict(event="pull_request"), dict(head_repository=dict(id=3)),
+                    dict(path="other.yml"), dict(conclusion="failure")]:
+            self.assertFalse(f.review_wakeup(dict(run, **bad)))
+
+    @patch("flash_cloud.read_plan", return_value={"1-color": None})
+    @patch.dict(f.os.environ, GITHUB_SHA="base", GITHUB_EVENT_PATH="event.json")
+    @patch("flash_cloud.time.time", return_value=1)
+    @patch("flash_cloud.time.sleep")
+    @patch("flash_cloud.threads", return_value=True)
+    @patch("flash_cloud.scope", return_value="card")
+    @patch("flash_cloud.Path.read_text")
+    @patch("flash_cloud.api")
+    def test_review_wakeup_rechecks_live_state(self, api, read, scope, threads, *_):
+        tip = "a" * 40
+        branch = "flash/1-color"
+        repo = dict(id=1518313507)
+        run = dict(event="pull_request_review", head_repository=repo, head_sha=tip,
+                   head_branch=branch, path=".github/workflows/flash-review.yml",
+                   conclusion="success", pull_requests=[dict(number=111)])
+        read.return_value = f.json.dumps(dict(workflow_run=run))
+        pr = dict(number=111, user=dict(id=f.APP), state="open", draft=False,
+                  base=dict(ref="main", sha="base"), mergeable_state="clean",
+                  head=dict(ref=branch, repo=repo, sha=tip), created_at="01")
+        ci = dict(run, event="pull_request", created_at="02", id=9)
+        reviews, merges = [], []
+
+        def respond(path, method="GET", **kw):
+            if path.startswith("pulls?"):
+                return [pr]
+            if path.startswith("actions/workflows/"):
+                return dict(workflow_runs=[ci])
+            if path == "actions/runs/9/jobs":
+                return dict(jobs=[dict(name="verify", conclusion="success", head_sha=tip)])
+            if "statuses?" in path:
+                return []
+            if "reviews?" in path:
+                return reviews
+            if path == "pulls/111":
+                return pr
+            if path == "branches/main":
+                return dict(commit=dict(sha="base"))
+            self.assertEqual((path, method), ("pulls/111/merge", "PUT"))
+            merges.append(kw["sha"])
+            return dict(merged=True, sha="merged")
+        api.side_effect = respond
+        f.main()
+        reviews.append(dict(state="APPROVED", user=dict(id=241148414), commit_id=tip,
+                            body=f"FLASH independent review: {tip}\nEvidence"))
+        ci["conclusion"] = "failure"
+        f.main()
+        ci["conclusion"] = "success"
+        pr["head"]["sha"] = "old"
+        f.main()
+        pr["head"]["sha"] = tip
+        threads.return_value = False
+        f.main()
+        self.assertEqual(merges, [])
+        threads.return_value = True
+        f.main()
+        self.assertEqual(merges, [tip])
