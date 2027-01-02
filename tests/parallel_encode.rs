@@ -96,5 +96,21 @@ fn invalid_worker_count_or_output_extension_fails_before_encoding() {
     let err = render_scene_mp4(&scene, &wrong_extension, 1).unwrap_err();
     assert!(err.contains(".mp4"), "unexpected error: {err}");
     assert!(!wrong_extension.exists());
+
+    let existing = root.join("existing.mp4");
+    fs::write(&existing, b"keep me").unwrap();
+    let err = render_scene_mp4(&scene, &existing, 1).unwrap_err();
+    assert!(err.contains("already exists"), "unexpected error: {err}");
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+    assert!(
+        fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".flash-parallel-")
+        }),
+        "failed boundary validation must not leave staged output directories"
+    );
     let _ = fs::remove_dir_all(root);
 }

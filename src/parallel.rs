@@ -10,9 +10,13 @@
 use crate::encode::{FFmpegEncoder, RawVideoExport, VideoMetadata};
 use crate::scene::Scene;
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
@@ -515,8 +519,23 @@ pub fn render_scene_mp4(
     let config = ParallelExecutorConfig::new(workers, max_inflight)?;
     let output = output.into();
     validate_mp4_output_path(&output)?;
-    let output_path = output.clone();
-    let export = RawVideoExport::new(scene.width, scene.height, scene.fps, output)?;
+    match fs::symlink_metadata(&output) {
+        Ok(_) => {
+            return Err(format!(
+                "parallel MP4 output {} already exists; refusing to overwrite",
+                output.display()
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "parallel MP4 output metadata failed for {}: {error}",
+                output.display()
+            ));
+        }
+    }
+    let staged = StagedMp4::create(&output)?;
+    let export = RawVideoExport::new(scene.width, scene.height, scene.fps, staged.video.clone())?;
     let mut encoder = FFmpegEncoder::spawn(export)?;
     execute_parallel_frames(
         scene.frames,
@@ -533,13 +552,72 @@ pub fn render_scene_mp4(
         },
     )?;
     encoder.finish()?;
-    crate::encode::verify_playable_video(
-        &output_path,
+    let metadata = crate::encode::verify_playable_video(
+        &staged.video,
         scene.width,
         scene.height,
         scene.fps,
         scene.frames,
-    )
+    )?;
+    fs::hard_link(&staged.video, &output).map_err(|error| {
+        if error.kind() == ErrorKind::AlreadyExists {
+            format!(
+                "parallel MP4 output {} already exists; refusing to overwrite",
+                output.display()
+            )
+        } else {
+            format!(
+                "failed to publish parallel MP4 output {}: {error}",
+                output.display()
+            )
+        }
+    })?;
+    Ok(metadata)
+}
+
+static STAGED_MP4_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct StagedMp4 {
+    directory: PathBuf,
+    video: PathBuf,
+}
+
+impl StagedMp4 {
+    fn create(output: &Path) -> Result<Self, String> {
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for _ in 0..100 {
+            let sequence = STAGED_MP4_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let directory_name =
+                OsString::from(format!(".flash-parallel-{}-{sequence}.tmp", process::id()));
+            let directory = parent.join(directory_name);
+            match fs::create_dir(&directory) {
+                Ok(()) => {
+                    return Ok(StagedMp4 {
+                        video: directory.join("output.mp4"),
+                        directory,
+                    });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "failed to create staged MP4 directory {}: {error}",
+                        directory.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to create staged MP4 directory: too many collisions".to_string())
+    }
+}
+
+impl Drop for StagedMp4 {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.video);
+        let _ = fs::remove_dir(&self.directory);
+    }
 }
 
 fn validate_mp4_output_path(path: &Path) -> Result<(), String> {
