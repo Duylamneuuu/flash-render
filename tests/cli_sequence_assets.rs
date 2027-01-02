@@ -231,3 +231,72 @@ fn sequence_only_export_preserves_alpha_and_allows_odd_dimensions() {
     assert!(!root.join("alpha scene.mp4").exists());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn sequence_video_collisions_are_rejected_before_export() {
+    let root = test_root("output-collision");
+    let scene_path = root.join("scene.json");
+    fs::write(&scene_path, layered_scene()).unwrap();
+    let shared = root.join("shared.mp4");
+    let same_path = run_flash(&[
+        "render",
+        scene_path.to_str().unwrap(),
+        "-o",
+        shared.to_str().unwrap(),
+        "--png-sequence",
+        shared.to_str().unwrap(),
+    ]);
+    assert_eq!(same_path.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&same_path.stderr).contains("must be different"));
+    assert!(!shared.exists());
+
+    let occupied = root.join("occupied");
+    fs::write(&occupied, b"not a sequence directory").unwrap();
+    let trailing = format!("{}/", occupied.to_str().unwrap());
+    let video = root.join("video.mp4");
+    let trailing_slash = run_flash(&[
+        "render",
+        scene_path.to_str().unwrap(),
+        "-o",
+        video.to_str().unwrap(),
+        "--png-sequence",
+        &trailing,
+    ]);
+    assert_eq!(trailing_slash.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&trailing_slash.stderr).contains("already exists"));
+    assert!(!video.exists());
+    assert_eq!(fs::read(&occupied).unwrap(), b"not a sequence directory");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn delayed_sprite_failure_removes_incomplete_video_for_retry() {
+    let root = test_root("incomplete-video");
+    let scene_path = root.join("delayed missing.json");
+    fs::write(
+        &scene_path,
+        r##"{"version":1,"width":4,"height":4,"fps":24,"frames":2,"background":"#0000FF",
+             "nodes":[{"id":"delayed","kind":"group","x":0,"y":0,"width":2,"height":2,"offset":1,
+             "children":[{"id":"sprite","kind":"image","x":0,"y":0,"width":2,"height":2,
+             "source":"assets/missing.png"}]}]}"##,
+    )
+    .unwrap();
+    let video = root.join("retry output.mp4");
+
+    let result = run_flash(&[
+        "render",
+        scene_path.to_str().unwrap(),
+        "-o",
+        video.to_str().unwrap(),
+        "--asset-root",
+        root.to_str().unwrap(),
+    ]);
+
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("failed to render frame 1"));
+    assert!(
+        !video.exists(),
+        "incomplete video must not block fixing the asset and retrying"
+    );
+    let _ = fs::remove_dir_all(root);
+}

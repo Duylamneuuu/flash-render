@@ -593,6 +593,25 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
 }
 
 fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
+    let remove_video_on_error = args
+        .output
+        .as_ref()
+        .is_some_and(|output| fs::symlink_metadata(output).is_err());
+    let video_output = args.output.clone();
+    match run_render_inner(args) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if remove_video_on_error {
+                if let Some(output) = video_output {
+                    let _ = fs::remove_file(output);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_render_inner(args: RenderArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
     if let Some(output) = args.output.as_ref() {
@@ -609,7 +628,7 @@ fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
     let mut sequence = args
         .png_sequence
         .as_ref()
-        .map(|path| png_sequence_export(&document, path))
+        .map(|path| png_sequence_export(&document, path, args.output.as_ref()))
         .transpose()?;
     let mut assets = asset_cache(&args.scene, args.asset_root.as_ref())?;
     let mut encoder = export
@@ -659,16 +678,20 @@ fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
     Ok(())
 }
 
+fn canonical_output_key(path: &Path) -> Option<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name()?;
+    Some(parent.canonicalize().ok()?.join(name))
+}
+
 fn png_sequence_export(
     document: &scene::Scene,
     path: &Path,
+    video_output: Option<&PathBuf>,
 ) -> Result<encode::PngSequenceExport, RunFailure> {
-    if fs::symlink_metadata(path).is_ok() {
-        return Err(invalid(format!(
-            "error: png sequence output {} already exists; refusing to overwrite",
-            path.display()
-        )));
-    }
     let name = path.file_name().ok_or_else(|| {
         invalid(format!(
             "error: png sequence output {} must include a directory name",
@@ -679,6 +702,24 @@ fn png_sequence_export(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let final_path = parent.join(name);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return Err(invalid(format!(
+            "error: png sequence output {} already exists; refusing to overwrite",
+            final_path.display()
+        )));
+    }
+    if let Some(video_output) = video_output {
+        let same_lexical_path =
+            video_output.as_path() == path || video_output.as_path() == final_path;
+        let same_canonical_parent = canonical_output_key(video_output)
+            .is_some_and(|video_key| Some(video_key) == canonical_output_key(&final_path));
+        if same_lexical_path || same_canonical_parent {
+            return Err(invalid(
+                "error: png sequence output must be different from the video output",
+            ));
+        }
+    }
     encode::PngSequenceExport::new(
         document.width,
         document.height,
