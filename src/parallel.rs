@@ -7,8 +7,11 @@
 //! of being silently skipped or reordered. The threaded executor uses only
 //! `std`, catches producer panics, and supports cooperative cancellation.
 
+use crate::encode::{FFmpegEncoder, RawVideoExport, VideoMetadata};
+use crate::scene::Scene;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -481,4 +484,72 @@ where
             ))
         }
     })
+}
+
+/// Number of frame buffers retained per worker by [`render_scene_mp4`].
+///
+/// Keeping twice the worker count live lets completed out-of-order work retain
+/// useful pipeline overlap without making memory usage proportional to the
+/// scene length.
+pub const PARALLEL_INFLIGHT_PER_WORKER: usize = 2;
+
+/// Render a validated scene through the bounded worker pool into an MP4.
+///
+/// Independent raster jobs are issued in ascending frame order, completed on
+/// the configured worker count, and passed to exactly one ordered FFmpeg input
+/// stream. `workers` must be non-zero. At most `workers *
+/// PARALLEL_INFLIGHT_PER_WORKER` frame buffers are live at once. Raster errors
+/// and panics surface at their exact presentation position and abort the
+/// incomplete export; encoder failures likewise terminate scheduling.
+pub fn render_scene_mp4(
+    scene: &Scene,
+    output: impl Into<PathBuf>,
+    workers: usize,
+) -> Result<VideoMetadata, String> {
+    if workers == 0 {
+        return Err("workers must be greater than zero".to_string());
+    }
+    let max_inflight = workers
+        .checked_mul(PARALLEL_INFLIGHT_PER_WORKER)
+        .ok_or_else(|| "workers is too large for the in-flight bound".to_string())?;
+    let config = ParallelExecutorConfig::new(workers, max_inflight)?;
+    let output = output.into();
+    validate_mp4_output_path(&output)?;
+    let output_path = output.clone();
+    let export = RawVideoExport::new(scene.width, scene.height, scene.fps, output)?;
+    let mut encoder = FFmpegEncoder::spawn(export)?;
+    execute_parallel_frames(
+        scene.frames,
+        config,
+        CancellationToken::new(),
+        |frame, _cancellation| crate::raster::render_frame(scene, frame),
+        |_frame, result| {
+            let Ok(rendered) = result else {
+                // The executor reports producer errors at their exact ordered
+                // position after this sink returns, preserving the root cause.
+                return Ok(());
+            };
+            encoder.write_frame(rendered.bytes())
+        },
+    )?;
+    encoder.finish()?;
+    crate::encode::verify_playable_video(
+        &output_path,
+        scene.width,
+        scene.height,
+        scene.fps,
+        scene.frames,
+    )
+}
+
+fn validate_mp4_output_path(path: &Path) -> Result<(), String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if extension.as_deref() == Some("mp4") {
+        Ok(())
+    } else {
+        Err("parallel MP4 output path must use the .mp4 extension".to_string())
+    }
 }
