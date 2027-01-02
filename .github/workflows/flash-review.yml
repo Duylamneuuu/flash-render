@@ -13,7 +13,9 @@ jobs:
       github.event.pull_request.head.repo.id == 1518313507 &&
       startsWith(github.event.pull_request.head.ref, 'flash/') &&
       github.event.review.commit_id == github.event.pull_request.head.sha &&
-      ((github.event.review.user.id == 241148414 && github.event.review.state == 'approved') ||
+      ((github.event.review.user.id == 241148414 &&
+        (github.event.review.state == 'approved' ||
+         (github.event.review.state == 'commented' && startsWith(github.event.review.body, 'FLASH-V1 ')))) ||
        github.event.review.user.id == 158243242)
     runs-on: ubuntu-latest
     timeout-minutes: 1

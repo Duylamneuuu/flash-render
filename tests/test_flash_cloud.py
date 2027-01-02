@@ -92,12 +92,15 @@ class Cloud(unittest.TestCase):
         pr = dict(number=111, user=dict(id=f.APP), state="open", draft=False,
                   base=dict(ref="main", sha="base"), mergeable_state="clean",
                   head=dict(ref=branch, repo=repo, sha=tip), created_at="01")
+        pr["body"] = "App submission\n\nCloses #42"
         ci = dict(run, event="pull_request", created_at="02", id=9)
         reviews, merges = [], []
 
         def respond(path, method="GET", **kw):
             if path.startswith("pulls?"):
                 return [pr]
+            if path == "issues/42":
+                return dict(user=dict(id=41898282), title="card")
             if path.startswith("actions/workflows/"):
                 return dict(workflow_runs=[ci])
             if path == "actions/runs/9/jobs":
@@ -111,6 +114,7 @@ class Cloud(unittest.TestCase):
             if path == "branches/main":
                 return dict(commit=dict(sha="base"))
             self.assertEqual((path, method), ("pulls/111/merge", "PUT"))
+            self.assertEqual(kw["commit_message"], "Closes #42")
             merges.append(kw["sha"])
             return dict(merged=True, sha="merged")
         api.side_effect = respond

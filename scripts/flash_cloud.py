@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from flash_receipt import decision
+from flash_receipt import decision, RELAY
 from queue_lib import read_plan
 from worker import END
 
@@ -92,15 +92,24 @@ def owner_review(reviews, statuses, head):
 
 
 def review_ready(reviews, statuses, head, base, number):
-    """Signed feedback can stop a merge. PASS alone does not grant approval."""
+    """Called only for scoped App PRs. Don't override a native report."""
     if (len(statuses) >= 100 or len(reviews) >= 100
             or any(r["state"] == "CHANGES_REQUESTED" for r in reviews)):
         return False
     verdict = decision(reviews, number, base, head, time.time())
     if verdict in ("BLOCK", "HOLD"):
         return False
-    return (clean_review(reviews, statuses, head, number)
-            or owner_review(reviews, statuses, head))
+    if any(s["context"] == "Devin Review" for s in statuses):
+        return clean_review(reviews, statuses, head, number)
+    current = [r for r in reviews if r["commit_id"] == head]
+    if any(r["user"]["id"] == REVIEWER for r in current):
+        return False
+    if owner_review(reviews, statuses, head):
+        return True
+    # No silent override of an unrelated comment, dismissal or manual review.
+    return verdict == "PASS" and all(
+        r["user"]["id"] == RELAY and r["state"] == "COMMENTED"
+        and (r.get("body") or "").startswith("FLASH-V1 ") for r in current)
 
 
 def threads(number, head):
@@ -186,7 +195,7 @@ def main():
         pr = api("pulls", "POST", title=title, head=branch, base="main",
                  body=f"Managed by FLASH Worker. Submitted head `{head}`.\n\n"
                       f"Acceptance: {read_plan()[key].test}\n\n"
-                      f"Require FLASH CI and clean Devin Review or independently verified owner review on the current commit.\n\nCloses #{issue}")
+                      f"Require FLASH CI and clean native review or, when absent, verified signed independent review or owner attestation.\n\nCloses #{issue}")
         require(matches(pr, branch, head), "PR head changed")
         print("Opened", pr["html_url"])
         return
@@ -195,6 +204,16 @@ def main():
         return
     require(len(prs) == 1 and matches(prs[0], branch, head), "Not our exact PR")
     n = prs[0]["number"]
+    # Only close a matching official queue issue. Never copy arbitrary PR text
+    # (including external closing references) into a squash commit.
+    close = {}
+    footer = re.search(r"\n\nCloses #([1-9][0-9]{0,9})\s*\Z", prs[0].get("body") or "")
+    if footer:
+        issue = int(footer[1])
+        item = api(f"issues/{issue}")
+        require(item["user"]["id"] == 41898282 and item["title"] == title
+                and "pull_request" not in item, "Official issue mismatch")
+        close["commit_message"] = f"Closes #{issue}"
     runs = api(f"actions/workflows/474564731/runs?event=pull_request&head_sha={head}&per_page=100")
     ci = next((r for r in runs["workflow_runs"] if r["head_branch"] == branch
                and r["head_repository"]["id"] == 1518313507
@@ -207,7 +226,8 @@ def main():
     jobs = api(f"actions/runs/{ci['id']}/jobs")
     require(any(j["name"] == "verify" and j["conclusion"] == "success" and j["head_sha"] == head
                 for j in jobs["jobs"]), "Missing verify job")
-    for delay in (0, 30, 60, 90):
+    # A late signed report now emits its own review signal.
+    for delay in (0, 12):
         time.sleep(delay)
         statuses = api(f"commits/{head}/statuses?per_page=100")
         reviews = api(f"pulls/{n}/reviews?per_page=100")
@@ -224,8 +244,10 @@ def main():
     final_reviews = api(f"pulls/{n}/reviews?per_page=100")
     final_statuses = api(f"commits/{head}/statuses?per_page=100")
     require(review_ready(final_reviews, final_statuses, head, base, n)
-            and threads(n, head), "Review changed")
-    result = api(f"pulls/{n}/merge", "PUT", sha=head, merge_method="squash", commit_title=f"{title} (#{n})")
+            and threads(n, head) and api("branches/main")["commit"]["sha"] == base
+            and time.time() < END, "Review or base changed")
+    result = api(f"pulls/{n}/merge", "PUT", sha=head, merge_method="squash",
+                 commit_title=f"{title} (#{n})", **close)
     require(result["merged"], "GitHub declined merge")
     print("Merged", n, result["sha"])
 
