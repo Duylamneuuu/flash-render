@@ -205,6 +205,116 @@ pub fn diagnostics_to_json(diagnostics: &[Diagnostic]) -> String {
     format!("{{\"version\":{SCHEMA_VERSION},\"diagnostics\":[{diagnostics}]}}")
 }
 
+/// Result of inspecting one scene document without rendering it.
+///
+/// `predicted_frames` is the exact number of output frame indices declared by
+/// a valid scene. It is `None` when validation fails because a partial or
+/// unsafe scene must not be rendered. Diagnostics are stable v1 objects and
+/// use error severity for every scene validation failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SceneInspection {
+    valid: bool,
+    predicted_frames: Option<u32>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl SceneInspection {
+    /// Whether the input passed scene parsing and validation.
+    pub fn valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Predicted output frame count for a valid scene, or `None` for invalid input.
+    pub fn predicted_frames(&self) -> Option<u32> {
+        self.predicted_frames
+    }
+
+    /// Validation diagnostics in deterministic order.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// Serialize this scene inspection using the stable v1 report order:
+    /// `version`, `valid`, `predicted_frames`, then `diagnostics`.
+    pub fn to_json(&self) -> String {
+        let predicted_frames = self
+            .predicted_frames
+            .map(|frames| frames.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        let diagnostics = self
+            .diagnostics
+            .iter()
+            .map(Diagnostic::to_json)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"version\":{SCHEMA_VERSION},\"valid\":{},\"predicted_frames\":{predicted_frames},\"diagnostics\":[{diagnostics}]}}",
+            self.valid
+        )
+    }
+}
+
+/// Inspect a scene JSON document and report validity plus its predicted frame count.
+///
+/// This function never panics on malformed input and never executes scene-controlled
+/// code. A valid scene has an empty diagnostics array. An invalid scene produces one
+/// error diagnostic whose path is translated from scene validation format such as
+/// `nodes[0].fill` to the stable JSONPath-like form `$.nodes[0].fill`.
+pub fn inspect_scene(input: &str) -> SceneInspection {
+    match crate::scene::parse(input) {
+        Ok(scene) => SceneInspection {
+            valid: true,
+            predicted_frames: Some(scene.frames),
+            diagnostics: Vec::new(),
+        },
+        Err(error) => SceneInspection {
+            valid: false,
+            predicted_frames: None,
+            diagnostics: vec![scene_error_diagnostic(&error)],
+        },
+    }
+}
+
+/// Convenience wrapper returning the stable serialized scene inspection report.
+pub fn inspect_scene_json(input: &str) -> String {
+    inspect_scene(input).to_json()
+}
+
+fn scene_error_diagnostic(error: &str) -> Diagnostic {
+    let (field, detail) = error
+        .split_once(':')
+        .map(|(field, detail)| (field, detail.trim()))
+        .unwrap_or(("scene", error));
+    let path = scene_error_path(field);
+    let code = if matches!(field, "scene" | "scene json" | "version") {
+        codes::INVALID_SCENE
+    } else if detail.contains("exceeds maximum") {
+        codes::RESOURCE_LIMIT
+    } else {
+        codes::INVALID_FIELD
+    };
+    let action = match code {
+        codes::INVALID_SCENE => "Provide a valid scene v1 JSON document",
+        codes::RESOURCE_LIMIT => "Reduce the value within the documented scene limits",
+        _ => "Correct the identified scene field",
+    };
+    let hint = if detail.is_empty() {
+        format!("{action} at {path}")
+    } else {
+        format!("{action} at {path}: {detail}")
+    };
+    Diagnostic::error(code, None, &path, None, &hint)
+        .expect("scene validation errors must map to stable diagnostics")
+}
+
+fn scene_error_path(field: &str) -> String {
+    if field.is_empty() || field == "scene" || field == "scene json" || field.contains(',') {
+        "$".to_string()
+    } else {
+        format!("$.{field}")
+    }
+}
+
 fn validate_code(code: &str) -> Result<(), String> {
     if code.is_empty() {
         return Err("code must be non-empty".to_string());

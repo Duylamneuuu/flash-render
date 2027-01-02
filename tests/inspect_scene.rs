@@ -1,0 +1,64 @@
+use flash_render::inspect::{inspect_scene, inspect_scene_json};
+
+fn valid_scene() -> &'static str {
+    r##"{
+      "version": 1, "width": 160, "height": 90, "fps": 24, "frames": 24,
+      "background": "#0E1420",
+      "nodes": [
+        {"id":"sun","kind":"rect","x":0,"y":37,"width":16,"height":16,"fill":"#FFA826",
+         "keys":{"x":[[0,0],[23,144]]}}
+      ]
+    }"##
+}
+
+#[test]
+fn golden_json_for_example_reports_predicted_frame_count() {
+    assert_eq!(
+        inspect_scene_json(include_str!("../examples/demo.json")),
+        r#"{"version":1,"valid":true,"predicted_frames":24,"diagnostics":[]}"#
+    );
+
+    let inspection = inspect_scene(include_str!("../examples/demo.json"));
+    assert!(inspection.valid());
+    assert_eq!(inspection.predicted_frames(), Some(24));
+    assert!(inspection.diagnostics().is_empty());
+}
+
+#[test]
+fn golden_json_for_three_invalid_examples() {
+    let malformed = r#"{"version":1"#;
+    assert_eq!(
+        inspect_scene_json(malformed),
+        r#"{"version":1,"valid":false,"predicted_frames":null,"diagnostics":[{"code":"invalid-scene","severity":"error","node":null,"path":"$","frame":null,"hint":"Provide a valid scene v1 JSON document at $: expected ',' or '}' in object at character 13"}]}"#
+    );
+
+    let oversized = valid_scene().replace(r#""width": 160"#, r#""width": 8193"#);
+    assert_eq!(
+        inspect_scene_json(&oversized),
+        r#"{"version":1,"valid":false,"predicted_frames":null,"diagnostics":[{"code":"resource-limit","severity":"error","node":null,"path":"$.width","frame":null,"hint":"Reduce the value within the documented scene limits at $.width: scene width 8193 exceeds maximum 8192"}]}"#
+    );
+
+    let negative_size_keyframe = valid_scene().replace(
+        r#""keys":{"x":[[0,0],[23,144]]}"#,
+        r#""keys":{"width":[[0,-1]]}"#,
+    );
+    assert_eq!(
+        inspect_scene_json(&negative_size_keyframe),
+        r#"{"version":1,"valid":false,"predicted_frames":null,"diagnostics":[{"code":"invalid-field","severity":"error","node":null,"path":"$.nodes[0].keys.width[0][1]","frame":null,"hint":"Correct the identified scene field at $.nodes[0].keys.width[0][1]: keyframe value must be non-negative"}]}"#
+    );
+}
+
+#[test]
+fn invalid_scene_reports_no_predicted_frame_count_or_node() {
+    let input = valid_scene().replace("#FFA826", "FFA826");
+    let inspection = inspect_scene(&input);
+    assert!(!inspection.valid());
+    assert_eq!(inspection.predicted_frames(), None);
+    assert_eq!(inspection.diagnostics().len(), 1);
+    let diagnostic = &inspection.diagnostics()[0];
+    assert_eq!(diagnostic.code(), "invalid-field");
+    assert_eq!(diagnostic.node(), None);
+    assert_eq!(diagnostic.path(), "$.nodes[0].fill");
+    assert_eq!(diagnostic.frame(), None);
+    assert!(diagnostic.hint().contains("malformed color"));
+}
