@@ -631,8 +631,12 @@ fn scaled_frame_pixel(
     if local_x < x || local_y < y || local_x >= x + width || local_y >= y + height {
         return None;
     }
-    let source_x = ((local_x - x) / width * f64::from(source.width())).floor() as u32;
-    let source_y = ((local_y - y) / height * f64::from(source.height())).floor() as u32;
+    let source_x = ((local_x - x) / width * f64::from(source.width()))
+        .floor()
+        .min(f64::from(source.width() - 1)) as u32;
+    let source_y = ((local_y - y) / height * f64::from(source.height()))
+        .floor()
+        .min(f64::from(source.height() - 1)) as u32;
     source
         .pixel(source_x, source_y)
         .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
