@@ -51,7 +51,11 @@ def state(cards, paths, refs, now):
         elif refs[k][2].startswith("[blocked]"):
             value = "blocked"
         elif now - refs[k][1] >= TTL:
-            value = "recover"
+            # A finished branch can wait for review longer than its claim TTL.
+            # Inspect the fetched tree, never PR code or a personal API token.
+            marker = ".flash/done/" + k
+            files = git("ls-tree", "--name-only", refs[k][0], "--", marker)
+            value = "review" if marker in files.splitlines() else "recover"
         else:
             value = "busy"
         result[k] = value
