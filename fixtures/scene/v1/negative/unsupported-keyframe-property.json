@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "width": 160,
+  "height": 90,
+  "fps": 24,
+  "frames": 48,
+  "background": "#0E1420",
+  "nodes": [
+    {
+      "id": "orb",
+      "kind": "circle",
+      "x": 0,
+      "y": 0,
+      "radius": 1,
+      "fill": "#FFFFFF",
+      "keys": {
+        "width": [
+          [
+            0,
+            1
+          ]
+        ]
+      }
+    }
+  ]
+}

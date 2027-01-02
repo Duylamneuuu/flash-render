@@ -1,0 +1,51 @@
+{
+  "schema": "docs/scene/v1.schema.json",
+  "positive": [
+    "positive/all-node-kinds.json",
+    "positive/group-depth-boundary.json",
+    "positive/numeric-boundaries.json",
+    "positive/rect-legacy.json"
+  ],
+  "negative": [
+    {
+      "input": "negative/duplicate-id.json",
+      "diagnostic": "negative/duplicate-id.expected.txt"
+    },
+    {
+      "input": "negative/escaping-image-source.json",
+      "diagnostic": "negative/escaping-image-source.expected.txt"
+    },
+    {
+      "input": "negative/group-depth-nine.json",
+      "diagnostic": "negative/group-depth-nine.expected.txt"
+    },
+    {
+      "input": "negative/invalid-text-align.json",
+      "diagnostic": "negative/invalid-text-align.expected.txt"
+    },
+    {
+      "input": "negative/malformed-background.json",
+      "diagnostic": "negative/malformed-background.expected.txt"
+    },
+    {
+      "input": "negative/negative-width-keyframe.json",
+      "diagnostic": "negative/negative-width-keyframe.expected.txt"
+    },
+    {
+      "input": "negative/trailing-newline-background.json",
+      "diagnostic": "negative/trailing-newline-background.expected.txt"
+    },
+    {
+      "input": "negative/unknown-node-kind.json",
+      "diagnostic": "negative/unknown-node-kind.expected.txt"
+    },
+    {
+      "input": "negative/unsupported-keyframe-property.json",
+      "diagnostic": "negative/unsupported-keyframe-property.expected.txt"
+    },
+    {
+      "input": "negative/unsupported-version.json",
+      "diagnostic": "negative/unsupported-version.expected.txt"
+    }
+  ]
+}

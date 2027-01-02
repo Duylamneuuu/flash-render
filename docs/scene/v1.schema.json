@@ -1,0 +1,292 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Duylamneuuu/flash-render/main/docs/scene/v1.schema.json",
+  "title": "FLASH scene v1",
+  "description": "Structural schema for FLASH scene format version 1. The Rust parser additionally enforces semantic constraints that JSON Schema cannot express here: the width*height pixel budget, finite f64 numeric values, exact decimal lexical forms for integer fields, unique node ids across nested groups, strictly increasing keyframes inside the scene frame range, non-escaping portable image paths, valid affine transforms, and the maximum group nesting depth.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "width", "height", "fps", "frames", "background", "nodes"],
+  "properties": {
+    "version": { "const": 1 },
+    "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+    "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+    "fps": { "type": "integer", "minimum": 1, "maximum": 240 },
+    "frames": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "background": { "$ref": "#/$defs/hexColor" },
+    "nodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/node" }
+    }
+  },
+  "$defs": {
+    "hexColor": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}"
+        },
+        {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 9,
+          "pattern": "^#[0-9A-Fa-f]{8}"
+        }
+      ]
+    },
+    "number": {
+      "type": "number"
+    },
+    "nonNegativeNumber": {
+      "type": "number",
+      "minimum": 0
+    },
+    "positiveNumber": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "frameIndex": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "numericKeyframe": {
+      "type": "array",
+      "items": [
+        { "$ref": "#/$defs/frameIndex" },
+        { "$ref": "#/$defs/number" }
+      ],
+      "additionalItems": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "nonNegativeKeyframe": {
+      "type": "array",
+      "items": [
+        { "$ref": "#/$defs/frameIndex" },
+        { "$ref": "#/$defs/nonNegativeNumber" }
+      ],
+      "additionalItems": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "positiveKeyframe": {
+      "type": "array",
+      "items": [
+        { "$ref": "#/$defs/frameIndex" },
+        { "$ref": "#/$defs/positiveNumber" }
+      ],
+      "additionalItems": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "opacityKeyframe": {
+      "type": "array",
+      "items": [
+        { "$ref": "#/$defs/frameIndex" },
+        { "type": "number", "minimum": 0, "maximum": 1 }
+      ],
+      "additionalItems": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "numericTrack": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/numericKeyframe" },
+      "minItems": 1
+    },
+    "nonNegativeTrack": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonNegativeKeyframe" },
+      "minItems": 1
+    },
+    "positiveTrack": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/positiveKeyframe" },
+      "minItems": 1
+    },
+    "opacityTrack": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/opacityKeyframe" },
+      "minItems": 1
+    },
+    "nodeId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "transform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["a", "b", "c", "d", "e", "f"],
+      "properties": {
+        "a": { "$ref": "#/$defs/number" },
+        "b": { "$ref": "#/$defs/number" },
+        "c": { "$ref": "#/$defs/number" },
+        "d": { "$ref": "#/$defs/number" },
+        "e": { "$ref": "#/$defs/number" },
+        "f": { "$ref": "#/$defs/number" }
+      }
+    },
+    "repeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end"],
+      "properties": {
+        "start": { "$ref": "#/$defs/frameIndex" },
+        "end": { "$ref": "#/$defs/frameIndex" }
+      }
+    },
+    "rectKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/numericTrack" },
+        "y": { "$ref": "#/$defs/numericTrack" },
+        "width": { "$ref": "#/$defs/nonNegativeTrack" },
+        "height": { "$ref": "#/$defs/nonNegativeTrack" }
+      }
+    },
+    "circleKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/numericTrack" },
+        "y": { "$ref": "#/$defs/numericTrack" },
+        "radius": { "$ref": "#/$defs/nonNegativeTrack" }
+      }
+    },
+    "imageKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/numericTrack" },
+        "y": { "$ref": "#/$defs/numericTrack" },
+        "width": { "$ref": "#/$defs/nonNegativeTrack" },
+        "height": { "$ref": "#/$defs/nonNegativeTrack" }
+      }
+    },
+    "textKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/numericTrack" },
+        "y": { "$ref": "#/$defs/numericTrack" },
+        "width": { "$ref": "#/$defs/nonNegativeTrack" },
+        "size": { "$ref": "#/$defs/positiveTrack" }
+      }
+    },
+    "groupKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/numericTrack" },
+        "y": { "$ref": "#/$defs/numericTrack" },
+        "width": { "$ref": "#/$defs/nonNegativeTrack" },
+        "height": { "$ref": "#/$defs/nonNegativeTrack" },
+        "opacity": { "$ref": "#/$defs/opacityTrack" }
+      }
+    },
+    "node": {
+      "anyOf": [
+        { "$ref": "#/$defs/rectNode" },
+        { "$ref": "#/$defs/circleNode" },
+        { "$ref": "#/$defs/imageNode" },
+        { "$ref": "#/$defs/textNode" },
+        { "$ref": "#/$defs/groupNode" }
+      ]
+    },
+    "rectNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "x", "y", "width", "height", "fill"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": { "const": "rect" },
+        "x": { "$ref": "#/$defs/number" },
+        "y": { "$ref": "#/$defs/number" },
+        "width": { "$ref": "#/$defs/nonNegativeNumber" },
+        "height": { "$ref": "#/$defs/nonNegativeNumber" },
+        "fill": { "$ref": "#/$defs/hexColor" },
+        "keys": { "$ref": "#/$defs/rectKeys" }
+      }
+    },
+    "circleNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "x", "y", "radius", "fill"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": { "const": "circle" },
+        "x": { "$ref": "#/$defs/number" },
+        "y": { "$ref": "#/$defs/number" },
+        "radius": { "$ref": "#/$defs/nonNegativeNumber" },
+        "fill": { "$ref": "#/$defs/hexColor" },
+        "keys": { "$ref": "#/$defs/circleKeys" }
+      }
+    },
+    "imageNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "x", "y", "width", "height", "source"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": { "const": "image" },
+        "x": { "$ref": "#/$defs/number" },
+        "y": { "$ref": "#/$defs/number" },
+        "width": { "$ref": "#/$defs/nonNegativeNumber" },
+        "height": { "$ref": "#/$defs/nonNegativeNumber" },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Portable project-relative asset path. The parser rejects absolute paths, backslashes, URL or drive syntax, empty/dot/dot-dot components, and control characters."
+        },
+        "keys": { "$ref": "#/$defs/imageKeys" }
+      }
+    },
+    "textNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "x", "y", "text", "fill"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": { "const": "text" },
+        "x": { "$ref": "#/$defs/number" },
+        "y": { "$ref": "#/$defs/number" },
+        "text": { "type": "string" },
+        "fill": { "$ref": "#/$defs/hexColor" },
+        "size": { "$ref": "#/$defs/positiveNumber" },
+        "width": { "$ref": "#/$defs/nonNegativeNumber" },
+        "align": { "enum": ["left", "center", "right"] },
+        "keys": { "$ref": "#/$defs/textKeys" }
+      }
+    },
+    "groupNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "x", "y", "width", "height", "children"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": { "const": "group" },
+        "x": { "$ref": "#/$defs/number" },
+        "y": { "$ref": "#/$defs/number" },
+        "width": { "$ref": "#/$defs/nonNegativeNumber" },
+        "height": { "$ref": "#/$defs/nonNegativeNumber" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blend": { "enum": ["source-over", "multiply"] },
+        "offset": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "repeat": { "$ref": "#/$defs/repeat" },
+        "transform": { "$ref": "#/$defs/transform" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        },
+        "keys": { "$ref": "#/$defs/groupKeys" }
+      }
+    }
+  }
+}
