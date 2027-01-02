@@ -207,6 +207,437 @@ impl Node {
     }
 }
 
+const SCENE_FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const SCENE_FNV_PRIME: u64 = 0x100000001b3;
+
+struct StableFingerprint(u64);
+
+impl StableFingerprint {
+    fn new(domain: &[u8]) -> Self {
+        let mut fingerprint = StableFingerprint(SCENE_FNV_OFFSET);
+        fingerprint.bytes(domain);
+        fingerprint
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(SCENE_FNV_PRIME);
+        }
+    }
+
+    fn len(&mut self, len: usize) {
+        self.raw(&(len as u64).to_le_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.len(bytes.len());
+        self.raw(bytes);
+    }
+
+    fn string(&mut self, value: &str) {
+        self.bytes(value.as_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn i64(&mut self, value: i64) {
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn f64(&mut self, value: f64) {
+        // Numeric comparisons in the scene model treat positive and negative
+        // zero as equal, so the canonical fingerprint does as well.
+        let value = if value == 0.0 { 0.0 } else { value };
+        self.raw(&value.to_bits().to_le_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn fingerprint_keys(keys: &BTreeMap<String, Keyframes>, fingerprint: &mut StableFingerprint) {
+    fingerprint.len(keys.len());
+    for (property, track) in keys {
+        fingerprint.string(property);
+        fingerprint.len(track.len());
+        for (frame, value) in track {
+            fingerprint.u32(*frame);
+            fingerprint.f64(*value);
+        }
+    }
+}
+
+fn fingerprint_transform(transform: &AffineTransform, fingerprint: &mut StableFingerprint) {
+    for value in [
+        transform.a,
+        transform.b,
+        transform.c,
+        transform.d,
+        transform.e,
+        transform.f,
+    ] {
+        fingerprint.f64(value);
+    }
+}
+
+fn fingerprint_node(node: &Node, fingerprint: &mut StableFingerprint) {
+    match node {
+        Node::Rect(node) => {
+            fingerprint.u64(1);
+            fingerprint.string(&node.id);
+            for value in [node.x, node.y, node.width, node.height] {
+                fingerprint.f64(value);
+            }
+            fingerprint.string(&node.fill);
+            fingerprint_keys(&node.keys, fingerprint);
+        }
+        Node::Circle(node) => {
+            fingerprint.u64(2);
+            fingerprint.string(&node.id);
+            for value in [node.x, node.y, node.radius] {
+                fingerprint.f64(value);
+            }
+            fingerprint.string(&node.fill);
+            fingerprint_keys(&node.keys, fingerprint);
+        }
+        Node::Image(node) => {
+            fingerprint.u64(3);
+            fingerprint.string(&node.id);
+            for value in [node.x, node.y, node.width, node.height] {
+                fingerprint.f64(value);
+            }
+            fingerprint.string(&node.source);
+            fingerprint_keys(&node.keys, fingerprint);
+        }
+        Node::Text(node) => {
+            fingerprint.u64(4);
+            fingerprint.string(&node.id);
+            fingerprint.f64(node.x);
+            fingerprint.f64(node.y);
+            fingerprint.string(&node.text);
+            fingerprint.string(&node.fill);
+            fingerprint.f64(node.size);
+            match node.width {
+                Some(width) => {
+                    fingerprint.u64(1);
+                    fingerprint.f64(width);
+                }
+                None => fingerprint.u64(0),
+            }
+            fingerprint.u64(match node.align {
+                TextAlign::Left => 0,
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+            });
+            fingerprint_keys(&node.keys, fingerprint);
+        }
+        Node::Group(node) => {
+            fingerprint.u64(5);
+            fingerprint.string(&node.id);
+            for value in [node.x, node.y, node.width, node.height, node.opacity] {
+                fingerprint.f64(value);
+            }
+            fingerprint.u64(match node.blend {
+                GroupBlendMode::SourceOver => 0,
+                GroupBlendMode::Multiply => 1,
+            });
+            fingerprint.i64(node.offset);
+            match node.repeat {
+                Some(repeat) => {
+                    fingerprint.u64(1);
+                    fingerprint.u32(repeat.start);
+                    fingerprint.u32(repeat.end);
+                }
+                None => fingerprint.u64(0),
+            }
+            match &node.transform {
+                Some(transform) => {
+                    fingerprint.u64(1);
+                    fingerprint_transform(transform, fingerprint);
+                }
+                None => fingerprint.u64(0),
+            }
+            fingerprint.len(node.children.len());
+            for child in &node.children {
+                fingerprint_node(child, fingerprint);
+            }
+            fingerprint_keys(&node.keys, fingerprint);
+        }
+    }
+}
+
+/// Stable semantic fingerprint of one root-level layer.
+///
+/// For a group this fingerprint recursively covers the group's children. A
+/// nested edit therefore invalidates the containing root layer, which is the
+/// conservative granularity consumed by later cache integration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerFingerprint {
+    id: String,
+    kind: NodeKind,
+    fingerprint: u64,
+}
+
+impl LayerFingerprint {
+    /// Stable root-layer identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Root-layer node kind.
+    pub fn kind(&self) -> NodeKind {
+        self.kind
+    }
+
+    /// Canonical semantic fingerprint of the layer.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+}
+
+/// Versioned semantic identity for a parsed scene.
+///
+/// Fingerprints are computed from the parsed model rather than JSON text, so
+/// whitespace and object-field order do not affect them. The hash is a stable
+/// FNV-1a based identity within scene format v1, not a cryptographic proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SceneFingerprint {
+    settings: u64,
+    layers: Vec<LayerFingerprint>,
+}
+
+impl SceneFingerprint {
+    /// Fingerprint of dimensions, timing and background settings.
+    pub fn settings(&self) -> u64 {
+        self.settings
+    }
+
+    /// Root-layer fingerprints in painter order.
+    pub fn layers(&self) -> &[LayerFingerprint] {
+        &self.layers
+    }
+}
+
+/// Compute the stable semantic fingerprint of a valid scene.
+///
+/// Scenes constructed through [`parse`] have unique node IDs. Like other cache
+/// inputs, diffing manually constructed scenes with duplicate IDs is not
+/// meaningful and should be rejected by the caller first.
+pub fn fingerprint_scene(scene: &Scene) -> SceneFingerprint {
+    let mut settings = StableFingerprint::new(b"flash scene settings v1");
+    settings.u32(scene.width);
+    settings.u32(scene.height);
+    settings.u32(scene.fps);
+    settings.u32(scene.frames);
+    settings.string(&scene.background);
+
+    let layers = scene
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut fingerprint = StableFingerprint::new(b"flash scene layer v1");
+            fingerprint_node(node, &mut fingerprint);
+            LayerFingerprint {
+                id: node.id().to_string(),
+                kind: node.kind(),
+                fingerprint: fingerprint.finish(),
+            }
+        })
+        .collect();
+
+    SceneFingerprint {
+        settings: settings.finish(),
+        layers,
+    }
+}
+
+/// Semantic scene difference at conservative root-layer granularity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SceneDiff {
+    settings_changed: bool,
+    changed: Vec<String>,
+    added: Vec<String>,
+    removed: Vec<String>,
+    reordered: Vec<String>,
+    affected: Vec<String>,
+}
+
+impl SceneDiff {
+    /// Whether dimensions, fps, frame count or background changed.
+    pub fn settings_changed(&self) -> bool {
+        self.settings_changed
+    }
+
+    /// Existing root layers whose semantic fingerprints changed.
+    pub fn changed(&self) -> &[String] {
+        &self.changed
+    }
+
+    /// Root layers present only in the updated scene.
+    pub fn added(&self) -> &[String] {
+        &self.added
+    }
+
+    /// Root layers present only in the original scene.
+    pub fn removed(&self) -> &[String] {
+        &self.removed
+    }
+
+    /// Existing root layers inside the conservative reordered span.
+    pub fn reordered(&self) -> &[String] {
+        &self.reordered
+    }
+
+    /// Ordered union of every root layer that may be affected.
+    ///
+    /// A settings change affects every layer in either scene. The order is the
+    /// original painter order followed by updated-only layers in their painter
+    /// order.
+    pub fn affected(&self) -> &[String] {
+        &self.affected
+    }
+
+    /// Whether the two scenes have the same semantic fingerprint inputs.
+    pub fn is_empty(&self) -> bool {
+        !self.settings_changed
+            && self.changed.is_empty()
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.reordered.is_empty()
+    }
+}
+
+fn ordered_union(before: &[LayerFingerprint], after: &[LayerFingerprint]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in before
+        .iter()
+        .map(LayerFingerprint::id)
+        .chain(after.iter().map(LayerFingerprint::id))
+    {
+        if seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn reorder_span(before: &[LayerFingerprint], after: &[LayerFingerprint]) -> Vec<String> {
+    let after_ids: HashSet<&str> = after.iter().map(LayerFingerprint::id).collect();
+    let before_ids: HashSet<&str> = before.iter().map(LayerFingerprint::id).collect();
+    let before_common: Vec<&str> = before
+        .iter()
+        .map(LayerFingerprint::id)
+        .filter(|id| after_ids.contains(id))
+        .collect();
+    let after_common: Vec<&str> = after
+        .iter()
+        .map(LayerFingerprint::id)
+        .filter(|id| before_ids.contains(id))
+        .collect();
+    if before_common == after_common {
+        return Vec::new();
+    }
+
+    let len = before_common.len();
+    let mut first = 0;
+    while first < len && before_common[first] == after_common[first] {
+        first += 1;
+    }
+    let mut last = len;
+    while last > first && before_common[last - 1] == after_common[last - 1] {
+        last -= 1;
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in after_common[first..last]
+        .iter()
+        .chain(before_common[first..last].iter())
+    {
+        if seen.insert(*id) {
+            out.push((*id).to_string());
+        }
+    }
+    out
+}
+
+/// Compare two stable scene fingerprints.
+///
+/// Reordering is detected from the relative order of root-layer IDs that exist
+/// in both scenes. Inserting or removing a layer without changing that relative
+/// order is not itself a reorder. When any reorder is present, the conservative
+/// affected set covers the smallest leading/trailing mismatch span in both
+/// orders.
+pub fn diff_scene_fingerprints(before: &SceneFingerprint, after: &SceneFingerprint) -> SceneDiff {
+    let settings_changed = before.settings != after.settings;
+    let mut changed = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+
+    for layer in &before.layers {
+        match after
+            .layers
+            .iter()
+            .find(|candidate| candidate.id() == layer.id())
+        {
+            Some(updated) if updated.fingerprint() != layer.fingerprint() => {
+                changed.push(layer.id().to_string());
+            }
+            None => removed.push(layer.id().to_string()),
+            _ => {}
+        }
+    }
+    for layer in &after.layers {
+        if !before
+            .layers
+            .iter()
+            .any(|candidate| candidate.id() == layer.id())
+        {
+            added.push(layer.id().to_string());
+        }
+    }
+
+    let reordered = reorder_span(&before.layers, &after.layers);
+    let affected = if settings_changed {
+        ordered_union(&before.layers, &after.layers)
+    } else {
+        let wanted: HashSet<&str> = changed
+            .iter()
+            .chain(&removed)
+            .chain(&reordered)
+            .chain(&added)
+            .map(String::as_str)
+            .collect();
+        ordered_union(&before.layers, &after.layers)
+            .into_iter()
+            .filter(|id| wanted.contains(id.as_str()))
+            .collect()
+    };
+
+    SceneDiff {
+        settings_changed,
+        changed,
+        added,
+        removed,
+        reordered,
+        affected,
+    }
+}
+
+/// Compare two valid parsed scenes at conservative root-layer granularity.
+pub fn diff_scenes(before: &Scene, after: &Scene) -> SceneDiff {
+    diff_scene_fingerprints(&fingerprint_scene(before), &fingerprint_scene(after))
+}
+
 #[derive(Debug, PartialEq)]
 enum JsonValue {
     Null,
