@@ -1,4 +1,4 @@
-use flash_render::inspect::{inspect_scene, inspect_scene_json};
+use flash_render::inspect::{codes, inspect_scene, inspect_scene_json, Severity};
 
 fn valid_scene() -> &'static str {
     r##"{
@@ -61,4 +61,38 @@ fn invalid_scene_reports_no_predicted_frame_count_or_node() {
     assert_eq!(diagnostic.path(), "$.nodes[0].fill");
     assert_eq!(diagnostic.frame(), None);
     assert!(diagnostic.hint().contains("malformed color"));
+}
+
+#[test]
+fn unknown_field_paths_preserve_punctuation_reserved_names_and_nesting() {
+    for (key, expected_path) in [("x:y", "$.x:y"), ("a,b", "$.a,b"), ("scene", "$.scene")] {
+        let input = valid_scene().replace(
+            r#""version": 1, "width""#,
+            &format!(r#""version": 1, "{key}":1, "width""#),
+        );
+        let inspection = inspect_scene(&input);
+        assert!(!inspection.valid(), "{key} must be rejected");
+        let diagnostic = &inspection.diagnostics()[0];
+        assert_eq!(diagnostic.code(), codes::INVALID_FIELD, "key {key}");
+        assert_eq!(diagnostic.severity(), Severity::Error, "key {key}");
+        assert_eq!(diagnostic.path(), expected_path, "key {key}");
+    }
+
+    let nested = valid_scene().replace(r#""kind":"rect""#, r#""kind":"rect","x:y":1"#);
+    let inspection = inspect_scene(&nested);
+    let diagnostic = &inspection.diagnostics()[0];
+    assert_eq!(diagnostic.code(), codes::INVALID_FIELD);
+    assert_eq!(diagnostic.path(), "$.nodes[0].x:y");
+}
+
+#[test]
+fn golden_json_for_unknown_field_containing_colon() {
+    let input = valid_scene().replace(
+        r#""version": 1, "width""#,
+        r#""version": 1, "x:y":1, "width""#,
+    );
+    assert_eq!(
+        inspect_scene_json(&input),
+        r#"{"version":1,"valid":false,"predicted_frames":null,"diagnostics":[{"code":"invalid-field","severity":"error","node":null,"path":"$.x:y","frame":null,"hint":"Correct the identified scene field at $.x:y: unknown field"}]}"#
+    );
 }

@@ -281,12 +281,11 @@ pub fn inspect_scene_json(input: &str) -> String {
 }
 
 fn scene_error_diagnostic(error: &str) -> Diagnostic {
-    let (field, detail) = error
-        .split_once(':')
-        .map(|(field, detail)| (field, detail.trim()))
-        .unwrap_or(("scene", error));
-    let path = scene_error_path(field);
-    let code = if matches!(field, "scene" | "scene json" | "version") {
+    let (field, detail) = split_scene_error(error);
+    let path = scene_error_path(field, detail);
+    let code = if detail == "unknown field" {
+        codes::INVALID_FIELD
+    } else if matches!(field, "scene" | "scene json" | "version") {
         codes::INVALID_SCENE
     } else if detail.contains("exceeds maximum") {
         codes::RESOURCE_LIMIT
@@ -307,8 +306,24 @@ fn scene_error_diagnostic(error: &str) -> Diagnostic {
         .expect("scene validation errors must map to stable diagnostics")
 }
 
-fn scene_error_path(field: &str) -> String {
-    if field.is_empty() || field == "scene" || field == "scene json" || field.contains(',') {
+fn split_scene_error(error: &str) -> (&str, &str) {
+    if let Some((field, _)) = error.rsplit_once(": unknown field") {
+        return (field, "unknown field");
+    }
+    error
+        .split_once(':')
+        .map(|(field, detail)| (field, detail.trim()))
+        .unwrap_or(("scene", error))
+}
+
+fn scene_error_path(field: &str, detail: &str) -> String {
+    if detail == "unknown field" {
+        if field.is_empty() {
+            "$".to_string()
+        } else {
+            format!("$.{field}")
+        }
+    } else if field.is_empty() || field == "scene" || field == "scene json" || field.contains(',') {
         "$".to_string()
     } else {
         format!("$.{field}")
