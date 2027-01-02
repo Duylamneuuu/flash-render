@@ -383,13 +383,49 @@ pub struct TextLayout {
     pub height: u32,
 }
 
-fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
+/// Structured failure produced while laying out text.
+///
+/// Line and scalar indices are zero-based within the original input after
+/// splitting only on `\n`. They are intended for diagnostics; the display
+/// text remains compatible with the original string error API.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TextLayoutError {
+    /// A zero-width container cannot lay out even empty text.
+    ZeroWidth,
+    /// One required glyph cannot fit in the container at all.
+    GlyphTooWide {
+        hard_line: usize,
+        scalar_index: usize,
+        width: u32,
+        advance: u32,
+    },
+}
+
+impl std::fmt::Display for TextLayoutError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            TextLayoutError::ZeroWidth => {
+                formatter.write_str("wrap width must be greater than zero")
+            }
+            TextLayoutError::GlyphTooWide { width, advance, .. } => write!(
+                formatter,
+                "wrap width {width} is narrower than one glyph advance {advance}"
+            ),
+        }
+    }
+}
+
+fn wrap_hard_line(
+    line: &str,
+    width: u32,
+    hard_line: usize,
+) -> Result<Vec<String>, TextLayoutError> {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() {
         return Ok(vec![String::new()]);
     }
     if width == 0 {
-        return Err("wrap width must be greater than zero for non-empty text".to_string());
+        return Err(TextLayoutError::ZeroWidth);
     }
 
     let chars: Vec<char> = line.chars().collect();
@@ -417,9 +453,12 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
         }
 
         if advance > width && (value != ' ' || !seen_non_space) {
-            return Err(format!(
-                "wrap width {width} is narrower than one glyph advance {advance}"
-            ));
+            return Err(TextLayoutError::GlyphTooWide {
+                hard_line,
+                scalar_index: cursor,
+                width,
+                advance,
+            });
         }
 
         if value == ' ' {
@@ -454,9 +493,12 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
             cursor = next_start;
         } else {
             if cursor == start {
-                return Err(format!(
-                    "wrap width {width} is narrower than one glyph advance {advance}"
-                ));
+                return Err(TextLayoutError::GlyphTooWide {
+                    hard_line,
+                    scalar_index: cursor,
+                    width,
+                    advance,
+                });
             }
             lines.push(chars[start..cursor].iter().collect());
             start = cursor;
@@ -482,19 +524,19 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
 /// written and alignment is relative to their maximum width. Width zero is an
 /// explicit error rather than an unbounded split. Unsupported scalar values
 /// retain their deterministic `?` replacement advance.
-pub fn layout_text(
+pub fn layout_text_detailed(
     text: &str,
     wrap_width: Option<u32>,
     alignment: TextAlignment,
-) -> Result<TextLayout, String> {
+) -> Result<TextLayout, TextLayoutError> {
     if wrap_width == Some(0) {
-        return Err("wrap width must be greater than zero".to_string());
+        return Err(TextLayoutError::ZeroWidth);
     }
 
     let mut visual_lines = Vec::new();
-    for hard_line in text.split('\n') {
+    for (hard_line_index, hard_line) in text.split('\n').enumerate() {
         match wrap_width {
-            Some(width) => visual_lines.extend(wrap_hard_line(hard_line, width)?),
+            Some(width) => visual_lines.extend(wrap_hard_line(hard_line, width, hard_line_index)?),
             None => visual_lines.push(
                 hard_line
                     .strip_suffix('\r')
@@ -536,6 +578,139 @@ pub fn layout_text(
         max_advance_width,
         height,
     })
+}
+
+/// Wrap and align text, returning the original string error representation.
+///
+/// New callers that need stable locations for diagnostics should use
+/// [`layout_text_detailed`]. The string messages are unchanged.
+pub fn layout_text(
+    text: &str,
+    wrap_width: Option<u32>,
+    alignment: TextAlignment,
+) -> Result<TextLayout, String> {
+    layout_text_detailed(text, wrap_width, alignment).map_err(|error| error.to_string())
+}
+
+/// One unsupported scalar value found in a text node.
+///
+/// `first_line` and `first_column` are zero-based scalar positions after
+/// splitting on `\n` and ignoring a trailing `\r` exactly like measurement
+/// and rasterization. Distinct scalar values are reported once in first-use
+/// order, with `occurrences` counting every rendered occurrence.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct UnsupportedGlyphDiagnostic {
+    pub node_id: String,
+    pub character: char,
+    pub occurrences: usize,
+    pub first_line: usize,
+    pub first_column: usize,
+}
+
+/// Structured overflow cause suitable for a caller-owned diagnostic code.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TextOverflowCause {
+    ZeroWidth,
+    GlyphTooWide,
+}
+
+/// One layout-overflow failure attributed to a text node.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TextOverflowDiagnostic {
+    pub node_id: String,
+    pub cause: TextOverflowCause,
+    pub hard_line: Option<usize>,
+    pub scalar_index: Option<usize>,
+    pub width: u32,
+    pub advance: Option<u32>,
+}
+
+/// Text diagnostics exposed without depending on the inspect lane.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TextDiagnostics {
+    pub unsupported_glyphs: Vec<UnsupportedGlyphDiagnostic>,
+    pub overflow: Option<TextOverflowDiagnostic>,
+}
+
+/// Collect unsupported-glyph and layout-overflow diagnostics for one node.
+///
+/// The caller supplies the stable scene `node_id`; this text-lane API does
+/// not need to know scene structure. Unsupported scalar detection matches
+/// measurement and rasterization, including realistic multi-scalar UTF-8
+/// input and CRLF normalization. Layout overflow is reported with the exact
+/// hard-line and scalar index when one required glyph is wider than the
+/// container. An empty node ID is rejected because downstream diagnostics
+/// must remain attributable.
+pub fn diagnose_text(
+    node_id: &str,
+    text: &str,
+    wrap_width: Option<u32>,
+    alignment: TextAlignment,
+) -> Result<TextDiagnostics, String> {
+    if node_id.is_empty() {
+        return Err("node id must be non-empty for text diagnostics".to_string());
+    }
+
+    let mut diagnostics = TextDiagnostics::default();
+    let mut first_seen = BTreeMap::<char, (usize, usize)>::new();
+    let mut counts = BTreeMap::<char, usize>::new();
+    for (line_index, hard_line) in text.split('\n').enumerate() {
+        let measured = hard_line.strip_suffix('\r').unwrap_or(hard_line);
+        for (column_index, value) in measured.chars().enumerate() {
+            if !glyph_metrics(value).replacement {
+                continue;
+            }
+            first_seen
+                .entry(value)
+                .or_insert((line_index, column_index));
+            *counts.entry(value).or_insert(0) += 1;
+        }
+    }
+    let mut ordered = first_seen
+        .iter()
+        .map(|(character, position)| (*position, *character))
+        .collect::<Vec<_>>();
+    ordered.sort_unstable();
+    diagnostics.unsupported_glyphs = ordered
+        .into_iter()
+        .map(
+            |((first_line, first_column), character)| UnsupportedGlyphDiagnostic {
+                node_id: node_id.to_string(),
+                character,
+                occurrences: counts[&character],
+                first_line,
+                first_column,
+            },
+        )
+        .collect();
+
+    if let Err(error) = layout_text_detailed(text, wrap_width, alignment) {
+        diagnostics.overflow = Some(match error {
+            TextLayoutError::ZeroWidth => TextOverflowDiagnostic {
+                node_id: node_id.to_string(),
+                cause: TextOverflowCause::ZeroWidth,
+                hard_line: None,
+                scalar_index: None,
+                width: 0,
+                advance: None,
+            },
+            TextLayoutError::GlyphTooWide {
+                hard_line,
+                scalar_index,
+                width,
+                advance,
+            } => TextOverflowDiagnostic {
+                node_id: node_id.to_string(),
+                cause: TextOverflowCause::GlyphTooWide,
+                hard_line: Some(hard_line),
+                scalar_index: Some(scalar_index),
+                width,
+                advance: Some(advance),
+            },
+        });
+    }
+
+    Ok(diagnostics)
 }
 
 /// Input for one cached laid-out text run.
