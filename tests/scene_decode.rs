@@ -168,6 +168,24 @@ fn json_string_escapes_and_unicode_are_decoded() {
 }
 
 #[test]
+fn missing_separator_errors_point_at_the_unexpected_token() {
+    let err = parse(r#"{"version":1 "width":160}"#).expect_err("missing object comma must fail");
+    assert!(err.contains("expected ',' or '}'"), "{err}");
+    assert!(err.contains("character 14"), "{err}");
+    assert!(!err.contains("character 15"), "{err}");
+
+    let err = parse(r#"[1 {"x":2}]"#).expect_err("missing array comma must fail");
+    assert!(err.contains("expected ',' or ']'"), "{err}");
+    assert!(err.contains("character 4"), "{err}");
+    assert!(!err.contains("character 5"), "{err}");
+
+    let err = parse(r#"{"version" 1}"#).expect_err("missing object colon must fail");
+    assert!(err.contains("expected ':'"), "{err}");
+    assert!(err.contains("character 12"), "{err}");
+    assert!(!err.contains("character 13"), "{err}");
+}
+
+#[test]
 fn malformed_json_boundaries_are_rejected_before_validation() {
     for malformed in [
         r#"{"version":1,}"#,

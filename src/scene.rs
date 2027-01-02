@@ -151,9 +151,10 @@ impl JsonParser {
 
     fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
         for expected in literal.chars() {
-            if self.next() != Some(expected) {
+            if self.peek() != Some(expected) {
                 return Err(self.error("invalid literal"));
             }
+            self.next();
         }
         Ok(())
     }
@@ -199,15 +200,21 @@ impl JsonParser {
             }
             let key = self.parse_string()?;
             self.skip_ws();
-            if self.next() != Some(':') {
+            if self.peek() != Some(':') {
                 return Err(self.error("expected ':' after an object key"));
             }
+            self.next();
             let value = self.parse_value(depth + 1)?;
             object.insert(key, value);
             self.skip_ws();
-            match self.next() {
-                Some(',') => {}
-                Some('}') => return Ok(JsonValue::Object(object)),
+            match self.peek() {
+                Some(',') => {
+                    self.next();
+                }
+                Some('}') => {
+                    self.next();
+                    return Ok(JsonValue::Object(object));
+                }
                 _ => return Err(self.error("expected ',' or '}' in object")),
             }
         }
@@ -224,9 +231,14 @@ impl JsonParser {
         loop {
             entries.push(self.parse_value(depth + 1)?);
             self.skip_ws();
-            match self.next() {
-                Some(',') => {}
-                Some(']') => return Ok(JsonValue::Array(entries)),
+            match self.peek() {
+                Some(',') => {
+                    self.next();
+                }
+                Some(']') => {
+                    self.next();
+                    return Ok(JsonValue::Array(entries));
+                }
                 _ => return Err(self.error("expected ',' or ']' in array")),
             }
         }
@@ -236,9 +248,10 @@ impl JsonParser {
         let mut value = 0_u32;
         for _ in 0..4 {
             let digit = self
-                .next()
+                .peek()
                 .and_then(|ch| ch.to_digit(16))
                 .ok_or_else(|| self.error("invalid unicode escape"))?;
+            self.next();
             value = value * 16 + digit;
         }
         Ok(value)
@@ -251,14 +264,25 @@ impl JsonParser {
         let mut decoded = String::new();
         loop {
             let ch = self
-                .next()
+                .peek()
                 .ok_or_else(|| self.error("unterminated string"))?;
+            if matches!(ch, '\u{0000}'..='\u{001f}') {
+                return Err(self.error("unescaped control character in string"));
+            }
+            self.next();
             match ch {
                 '"' => return Ok(decoded),
                 '\\' => {
                     let escaped = self
-                        .next()
+                        .peek()
                         .ok_or_else(|| self.error("unterminated escape"))?;
+                    if !matches!(
+                        escaped,
+                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u'
+                    ) {
+                        return Err(self.error("unsupported string escape"));
+                    }
+                    self.next();
                     match escaped {
                         '"' => decoded.push('"'),
                         '\\' => decoded.push('\\'),
@@ -271,9 +295,14 @@ impl JsonParser {
                         'u' => {
                             let first = self.hex4()?;
                             let scalar = if (0xd800..=0xdbff).contains(&first) {
-                                if self.next() != Some('\\') || self.next() != Some('u') {
+                                if self.peek() != Some('\\') {
                                     return Err(self.error("unpaired unicode surrogate"));
                                 }
+                                self.next();
+                                if self.peek() != Some('u') {
+                                    return Err(self.error("unpaired unicode surrogate"));
+                                }
+                                self.next();
                                 let second = self.hex4()?;
                                 if !(0xdc00..=0xdfff).contains(&second) {
                                     return Err(self.error("unpaired unicode surrogate"));
@@ -288,11 +317,8 @@ impl JsonParser {
                                 .ok_or_else(|| self.error("invalid unicode scalar"))?;
                             decoded.push(ch);
                         }
-                        _ => return Err(self.error("unsupported string escape")),
+                        _ => unreachable!("escape was validated before consumption"),
                     }
-                }
-                '\u{0000}'..='\u{001f}' => {
-                    return Err(self.error("unescaped control character in string"));
                 }
                 _ => decoded.push(ch),
             }
