@@ -114,6 +114,29 @@ fn tagged_nodes_have_defaults_and_zero_size_boundaries() {
 }
 
 #[test]
+fn group_offset_preserves_exact_signed_integer_boundaries() {
+    for (raw, expected) in [
+        ("-9007199254740993", -9007199254740993_i64),
+        ("-9223372036854775808", i64::MIN),
+        ("9223372036854775807", i64::MAX),
+    ] {
+        let input = scene_with_nodes(&format!(
+            r##"[{{"id":"g","kind":"group","x":0,"y":0,"width":1,"height":1,"offset":{raw},"children":[]}}]"##
+        ));
+        let scene = parse(&input).unwrap();
+        assert_eq!(scene.nodes[0].as_group().unwrap().offset, expected);
+    }
+
+    for raw in ["-9223372036854775809", "9223372036854775808", "1.0", "1e3"] {
+        let input = scene_with_nodes(&format!(
+            r##"[{{"id":"g","kind":"group","x":0,"y":0,"width":1,"height":1,"offset":{raw},"children":[]}}]"##
+        ));
+        let err = parse(&input).expect_err("non-exact or out-of-range offset must fail");
+        assert!(err.contains("nodes[0].offset"), "{raw}: {err}");
+    }
+}
+
+#[test]
 fn group_depth_boundary_accepts_eight_and_rejects_nine_levels() {
     let accepted = scene_with_nodes(&format!("[{}]", group_chain(MAX_GROUP_DEPTH)));
     assert!(parse(&accepted).is_ok());

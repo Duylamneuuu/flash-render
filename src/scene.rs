@@ -211,7 +211,11 @@ impl Node {
 enum JsonValue {
     Null,
     Bool,
-    Number(f64, Option<u64>),
+    Number {
+        value: f64,
+        unsigned: Option<u64>,
+        signed: Option<i64>,
+    },
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -241,14 +245,14 @@ impl JsonValue {
 
     fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonValue::Number(_, unsigned) => *unsigned,
+            JsonValue::Number { unsigned, .. } => *unsigned,
             _ => None,
         }
     }
 
     fn as_f64(&self) -> Option<f64> {
         match self {
-            JsonValue::Number(value, _) => Some(*value),
+            JsonValue::Number { value, .. } => Some(*value),
             _ => None,
         }
     }
@@ -513,7 +517,16 @@ impl JsonParser {
         } else {
             raw.parse::<u64>().ok()
         };
-        Ok(JsonValue::Number(value, unsigned))
+        let signed = if fractional_or_exponent || !raw.starts_with('-') {
+            None
+        } else {
+            raw.parse::<i64>().ok()
+        };
+        Ok(JsonValue::Number {
+            value,
+            unsigned,
+            signed,
+        })
     }
 }
 
@@ -714,24 +727,19 @@ fn optional_i64_at(
         return Ok(None);
     };
     let path = join_path(base, key);
-    if let Some(unsigned) = value.as_u64() {
-        return i64::try_from(unsigned)
+    match value {
+        JsonValue::Number {
+            unsigned: Some(unsigned),
+            ..
+        } => i64::try_from(*unsigned)
             .map(Some)
-            .map_err(|_| format!("{path}: integer {unsigned} exceeds i64"));
+            .map_err(|_| format!("{path}: integer {unsigned} exceeds i64")),
+        JsonValue::Number {
+            signed: Some(signed),
+            ..
+        } => Ok(Some(*signed)),
+        _ => Err(format!("{path}: expected an integer")),
     }
-    let number = value
-        .as_f64()
-        .ok_or_else(|| format!("{path}: expected an integer"))?;
-    if !number.is_finite() || number.fract() != 0.0 {
-        return Err(format!("{path}: expected an integer"));
-    }
-    const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
-    if number < -MAX_EXACT_INTEGER || number > MAX_EXACT_INTEGER {
-        return Err(format!(
-            "{path}: integer {number} outside exactly representable i64 range"
-        ));
-    }
-    Ok(Some(number as i64))
 }
 
 fn non_negative(value: f64, path: &str, label: &str) -> Result<f64, String> {
