@@ -742,9 +742,12 @@ fn rounded_ratio_u8(sum: u128, denominator: u128) -> u8 {
 /// partial edge coverage. Alpha is the coverage-weighted mean rounded to the
 /// nearest integer, with exact halves rounded up. Color channels are first
 /// coverage-and-alpha weighted, then unpremultiplied by the same alpha weight
-/// and rounded with the same rule. Fully transparent output pixels are exactly
-/// `[0, 0, 0, 0]`; colors from fully transparent input pixels therefore cannot
-/// bleed into transparent edges.
+/// and rounded with the same rule. When filtering emits alpha zero, the whole
+/// output pixel is canonical transparent black `[0, 0, 0, 0]`, even when a
+/// small nonzero alpha weight rounded down to zero. Colors from fully
+/// transparent input pixels cannot bleed into transparent edges. This
+/// canonicalization applies only to actual filtering: the validated no-resize
+/// path copies input bytes exactly, including color channels whose alpha is zero.
 pub fn downsample_preview_rgba(
     source: &[u8],
     source_width: u32,
@@ -762,6 +765,21 @@ pub fn downsample_preview_rgba(
     rgba_len(max_width, max_height, "preview bound")?;
     let (output_width, output_height) =
         preview_dimensions(source_width, source_height, max_width, max_height)?;
+    if output_width == source_width && output_height == source_height {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(source.len()).map_err(|err| {
+            format!(
+                "preview copy allocation failed for {} bytes: {err}",
+                source.len()
+            )
+        })?;
+        pixels.extend_from_slice(source);
+        return Ok(PreviewImage {
+            width: output_width,
+            height: output_height,
+            pixels,
+        });
+    }
     let output_len = rgba_len(output_width, output_height, "preview output")?;
     let mut output = Vec::new();
     output
@@ -813,9 +831,8 @@ pub fn downsample_preview_rgba(
             let output_index =
                 (output_y as usize * output_width as usize + output_x as usize) * BYTES_PER_PIXEL;
             let alpha = rounded_ratio_u8(alpha_sum, total_area_weight);
-            output[output_index..output_index + 3].fill(0);
             output[output_index + 3] = alpha;
-            if alpha_sum != 0 {
+            if alpha != 0 {
                 for channel in 0..3 {
                     output[output_index + channel] =
                         rounded_ratio_u8(color_sums[channel], alpha_sum);

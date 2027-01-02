@@ -29,6 +29,22 @@ fn dimensions_are_aspect_preserving_bounded_and_never_upscale() {
 }
 
 #[test]
+fn no_resize_direct_copy_preserves_transparent_color_channels() {
+    let source = rgba_pixels(&[[123, 5, 9, 0]]);
+    let preview = downsample_preview_rgba(&source, 1, 1, 1, 1).unwrap();
+    assert_eq!((preview.width(), preview.height()), (1, 1));
+    assert_eq!(preview.pixels(), source.as_slice());
+}
+
+#[test]
+fn filtered_alpha_rounding_to_zero_returns_transparent_black() {
+    let source = rgba_pixels(&[[255, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0]]);
+    let preview = downsample_preview_rgba(&source, 3, 1, 1, 1).unwrap();
+    assert_eq!((preview.width(), preview.height()), (1, 1));
+    assert_eq!(preview.pixels(), &[0, 0, 0, 0]);
+}
+
+#[test]
 fn fractional_area_filtering_uses_partial_edge_coverage() {
     let source = rgba_pixels(&[[0, 0, 0, 255], [128, 128, 128, 255], [255, 255, 255, 255]]);
     let preview = downsample_preview_rgba(&source, 3, 1, 2, 1).unwrap();
