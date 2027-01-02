@@ -414,22 +414,29 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
             continue;
         }
 
-        if value == ' ' {
-            let mut end = cursor;
-            while end > start && chars[end - 1] == ' ' {
-                end -= 1;
-            }
-            lines.push(chars[start..end].iter().collect());
-            let mut next_start = cursor;
-            while next_start < chars.len() && chars[next_start] == ' ' {
-                next_start += 1;
-            }
-            start = next_start;
-            cursor = next_start;
-        } else if advance > width {
+        if advance > width {
             return Err(format!(
                 "wrap width {width} is narrower than one glyph advance {advance}"
             ));
+        }
+
+        if value == ' ' {
+            if seen_non_space {
+                let mut end = cursor;
+                while end > start && chars[end - 1] == ' ' {
+                    end -= 1;
+                }
+                lines.push(chars[start..end].iter().collect());
+                let mut next_start = cursor;
+                while next_start < chars.len() && chars[next_start] == ' ' {
+                    next_start += 1;
+                }
+                start = next_start;
+                cursor = next_start;
+            } else {
+                lines.push(chars[start..cursor].iter().collect());
+                start = cursor;
+            }
         } else if let Some(space_index) = last_wrap_space {
             let mut end = space_index;
             while end > start && chars[end - 1] == ' ' {

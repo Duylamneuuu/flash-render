@@ -126,6 +126,26 @@ fn trailing_spaces_consumed_at_wrap_do_not_create_spurious_blank_lines() {
 }
 
 #[test]
+fn leading_spaces_are_preserved_across_wrap_boundaries() {
+    let layout = layout_text("  i", Some(6), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&layout), vec![" ", " i"]);
+    assert_eq!(
+        layout
+            .lines
+            .iter()
+            .map(|line| line.advance_width)
+            .collect::<Vec<_>>(),
+        vec![4, 6]
+    );
+
+    let fits = layout_text(" ", Some(4), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&fits), vec![" "]);
+    assert!(layout_text(" ", Some(3), TextAlignment::Left)
+        .expect_err("width narrower than one space must fail")
+        .contains("narrower"));
+}
+
+#[test]
 fn unsupported_scalars_wrap_with_replacement_advances() {
     let layout = layout_text("é🙂", Some(6), TextAlignment::Left).unwrap();
     assert_eq!(texts(&layout), vec!["é", "🙂"]);
