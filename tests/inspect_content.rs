@@ -227,3 +227,22 @@ fn dense_baked_animation_scales_without_quadratic_track_validation() {
         inspection.diagnostics()
     );
 }
+
+#[test]
+fn negative_group_offset_repeat_cues_start_in_scene_range() {
+    let input = scene_with_frames(
+        2047,
+        r##"{"id":"advanced","kind":"group","x":0,"y":0,"width":10,"height":10,"offset":-160,
+              "repeat":{"start":0,"end":10},"children":[
+              {"id":"pulse","kind":"rect","x":0,"y":0,"width":4,"height":4,"fill":"#FFFFFF",
+               "keys":{"x":[[4,0],[5,8],[6,0]]}}
+            ]}"##,
+    );
+    let inspection = inspect_scene(&input);
+    let diagnostic = inspection
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code() == codes::CLIPPED_CONTENT)
+        .expect("clipped diagnostic");
+    assert_eq!(diagnostic.frame(), Some(5));
+}

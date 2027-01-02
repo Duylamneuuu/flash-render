@@ -398,11 +398,15 @@ fn insert_local_cue(
         if local_frame < repeat.end {
             let duration = repeat.end - repeat.start;
             let phase = local_frame - repeat.start;
-            for cycle in 0..REPEAT_CUE_CYCLES {
-                let raw = i128::from(repeat.start)
-                    + i128::from(cycle) * i128::from(duration)
-                    + i128::from(phase);
-                let scene_frame = raw + time_offset;
+            let duration = i128::from(duration);
+            let first_at_cycle_zero = i128::from(repeat.start) + i128::from(phase) + time_offset;
+            let first_cycle = if first_at_cycle_zero < 0 {
+                ((-first_at_cycle_zero) + duration - 1) / duration
+            } else {
+                0
+            };
+            for cycle in first_cycle..first_cycle + i128::from(REPEAT_CUE_CYCLES) {
+                let scene_frame = first_at_cycle_zero + cycle * duration;
                 if scene_frame >= i128::from(frames) {
                     break;
                 }
