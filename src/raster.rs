@@ -16,9 +16,6 @@ use crate::text::{
     glyph_bitmap, glyph_metrics, layout_text, TextAlignment, GLYPH_HEIGHT, LINE_ADVANCE,
     MAX_GLYPH_WIDTH,
 };
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::Path;
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -679,115 +676,27 @@ fn scene_aspect_fit(
 
 struct AssetResolver<'a> {
     cache: Option<&'a mut ImageAssetCache>,
-    track_asset_inputs: bool,
-    tracked_assets: BTreeMap<String, u64>,
 }
 
 impl<'a> AssetResolver<'a> {
     fn without_assets() -> AssetResolver<'a> {
-        AssetResolver {
-            cache: None,
-            track_asset_inputs: false,
-            tracked_assets: BTreeMap::new(),
-        }
+        AssetResolver { cache: None }
     }
 
     fn with_cache(cache: &'a mut ImageAssetCache) -> AssetResolver<'a> {
-        AssetResolver {
-            cache: Some(cache),
-            track_asset_inputs: false,
-            tracked_assets: BTreeMap::new(),
-        }
-    }
-
-    fn with_cache_tracking_inputs(cache: &'a mut ImageAssetCache) -> AssetResolver<'a> {
-        AssetResolver {
-            cache: Some(cache),
-            track_asset_inputs: true,
-            tracked_assets: BTreeMap::new(),
-        }
+        AssetResolver { cache: Some(cache) }
     }
 
     fn decode(&mut self, source: &str, path: &str) -> Result<std::sync::Arc<Frame>, String> {
-        let Some(cache) = self.cache.as_deref() else {
-            return Err(format!(
-                "{path}: image rendering requires an ImageAssetCache; use render_frame_with_assets"
-            ));
-        };
-        let before = if self.track_asset_inputs && !self.tracked_assets.contains_key(source) {
-            Some(asset_fingerprint(cache, source)?)
-        } else {
-            None
-        };
         let Some(cache) = self.cache.as_deref_mut() else {
             return Err(format!(
                 "{path}: image rendering requires an ImageAssetCache; use render_frame_with_assets"
             ));
         };
-        let decoded = cache
+        cache
             .decode_png_cached(source)
-            .map_err(|err| format!("{path}: {err}"))?;
-        if let Some(fingerprint) = before {
-            self.tracked_assets.insert(source.to_string(), fingerprint);
-        }
-        Ok(decoded)
+            .map_err(|err| format!("{path}: {err}"))
     }
-
-    fn tracked_asset_inputs(&mut self) -> Result<Vec<StaticAssetInput>, String> {
-        let tracked = self.tracked_assets.clone();
-        tracked
-            .into_iter()
-            .map(|(source, before)| {
-                let Some(cache) = self.cache.as_deref() else {
-                    return Err(format!(
-                        "static background asset {source:?} requires an ImageAssetCache"
-                    ));
-                };
-                let after = asset_fingerprint(cache, &source)?;
-                if after != before {
-                    return Err(format!(
-                        "static background asset bytes changed while snapshotting {source:?}; retry construction"
-                    ));
-                }
-                Ok(StaticAssetInput {
-                    source,
-                    fingerprint: after,
-                })
-            })
-            .collect()
-    }
-}
-
-fn asset_fingerprint(cache: &ImageAssetCache, source: &str) -> Result<u64, String> {
-    let path = cache.resolve_asset_path(source)?;
-    let mut file = std::fs::File::open(&path)
-        .map_err(|err| format!("static background asset {source:?} read failed: {err}"))?;
-    let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |byte: u8, fingerprint: &mut u64| {
-        *fingerprint ^= u64::from(byte);
-        *fingerprint = fingerprint.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for byte in file
-        .metadata()
-        .map_err(|err| format!("static background asset {source:?} metadata failed: {err}"))?
-        .len()
-        .to_le_bytes()
-    {
-        mix(byte, &mut fingerprint);
-    }
-    let mut buffer = [0u8; 8192];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|err| format!("static background asset {source:?} read failed: {err}"))?;
-        if read == 0 {
-            break;
-        }
-        for byte in &buffer[..read] {
-            mix(*byte, &mut fingerprint);
-        }
-    }
-    Ok(fingerprint)
 }
 
 fn animated_positive_extent(
@@ -1181,7 +1090,9 @@ fn node_is_time_independent(node: &Node) -> bool {
     match node {
         Node::Rect(node) => node.keys.is_empty(),
         Node::Circle(node) => node.keys.is_empty(),
-        Node::Image(node) => node.keys.is_empty(),
+        // Image generation and eviction are cache-lane concerns, so images are
+        // deliberately outside this raster-only reuse cache.
+        Node::Image(_) => false,
         Node::Text(node) => node.keys.is_empty(),
         Node::Group(node) => {
             node.keys.is_empty()
@@ -1223,11 +1134,7 @@ fn copy_frame_checked(frame: &Frame) -> Result<Frame, String> {
     Ok(copy)
 }
 
-fn render_static_background(
-    scene: &Scene,
-    static_layers: usize,
-    assets: &mut AssetResolver,
-) -> Result<Frame, String> {
+fn render_static_background(scene: &Scene, static_layers: usize) -> Result<Frame, String> {
     validate_frame_index(scene, 0)?;
     let mut frame = frame_initialized_to_background(scene)?;
     render_nodes(
@@ -1239,25 +1146,9 @@ fn render_static_background(
         0,
         "nodes",
         0,
-        assets,
+        &mut AssetResolver::without_assets(),
     )?;
     Ok(frame)
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct StaticAssetInput {
-    source: String,
-    fingerprint: u64,
-}
-
-fn render_static_background_snapshot(
-    scene: &Scene,
-    static_layers: usize,
-    assets: &mut AssetResolver,
-) -> Result<(Frame, Vec<StaticAssetInput>), String> {
-    let background = render_static_background(scene, static_layers, assets)?;
-    let inputs = assets.tracked_asset_inputs()?;
-    Ok((background, inputs))
 }
 
 /// Reusable rasterization of the time-independent root-layer prefix.
@@ -1267,68 +1158,34 @@ fn render_static_background_snapshot(
 /// This keeps reuse correct when moving foreground nodes overlap the static
 /// background, because every suffix layer is rasterized again over an exact
 /// copy of the cached pixels for each frame. Nested groups are reusable only
-/// when their complete subtree is time-independent.
+/// when their complete subtree is time-independent. Image nodes are treated as
+/// time-dependent for this cache: their generation and eviction semantics are
+/// owned by the image/cache lanes, so this raster cache does not snapshot or
+/// retain decoded assets.
 ///
 /// Scene settings and the fingerprint of the cached prefix are checked before
 /// every reused render. Edits to later dynamic layers do not invalidate the
 /// cache; edits, removals or insertions affecting the prefix return an error
-/// rather than emitting stale pixels. Static image inputs are decoded from the
-/// current project bytes into a renderer-owned asset cache at construction.
-/// Dynamic suffix images use the same owned cache, so one frame cannot mix
-/// generations through exact paths or in-project symlink aliases. The static
-/// inputs are fingerprinted and checked on every reused render; replacement,
-/// deletion or use without the required asset cache is an explicit error. The
-/// fingerprint is a cache identity optimization, not a cryptographic integrity
-/// proof.
+/// rather than emitting stale pixels.
 pub struct StaticBackgroundRenderer {
     static_layers: usize,
     settings: u64,
     layer_identity: Vec<LayerFingerprint>,
-    asset_inputs: Vec<StaticAssetInput>,
-    asset_cache: Option<ImageAssetCache>,
     background: Frame,
 }
 
 impl StaticBackgroundRenderer {
-    fn build(scene: &Scene, root: Option<&Path>) -> Result<Self, String> {
+    /// Build a reuse cache for a scene.
+    pub fn new(scene: &Scene) -> Result<Self, String> {
         let static_layers = static_background_prefix_len(&scene.nodes);
-        let mut asset_cache = root
-            .map(ImageAssetCache::new)
-            .transpose()
-            .map_err(|err| format!("static background asset cache: {err}"))?;
-        let (background, asset_inputs) = if let Some(cache) = asset_cache.as_mut() {
-            let mut assets = AssetResolver::with_cache_tracking_inputs(cache);
-            render_static_background_snapshot(scene, static_layers, &mut assets)?
-        } else {
-            let mut assets = AssetResolver::without_assets();
-            render_static_background_snapshot(scene, static_layers, &mut assets)?
-        };
+        let background = render_static_background(scene, static_layers)?;
         let fingerprint = fingerprint_scene(scene);
         Ok(StaticBackgroundRenderer {
             static_layers,
             settings: fingerprint.settings(),
             layer_identity: fingerprint.layers()[..static_layers].to_vec(),
-            asset_inputs,
-            asset_cache,
             background,
         })
-    }
-
-    /// Build a reuse cache for a scene whose static prefix has no image nodes.
-    ///
-    /// If the reusable prefix contains a visible image this constructor returns
-    /// an explicit asset-cache error; use [`Self::with_asset_root`] for image scenes.
-    pub fn new(scene: &Scene) -> Result<Self, String> {
-        Self::build(scene, None)
-    }
-
-    /// Build a reuse cache with its own project image asset cache at `root`.
-    ///
-    /// The cache is owned by the renderer so every static and dynamic image in
-    /// reused frames shares one stable decode generation. Entries in any other
-    /// `ImageAssetCache` for the same root are intentionally not observed.
-    pub fn with_asset_root(scene: &Scene, root: impl AsRef<Path>) -> Result<Self, String> {
-        Self::build(scene, Some(root.as_ref()))
     }
 
     /// Number of bottom root layers whose rasterized pixels are reused.
@@ -1349,43 +1206,19 @@ impl StaticBackgroundRenderer {
         Ok(())
     }
 
-    fn validate_asset_inputs(&self) -> Result<(), String> {
-        if self.asset_inputs.is_empty() {
-            return Ok(());
-        }
-        let Some(cache) = self.asset_cache.as_ref() else {
-            return Err(
-                "static background reuse: asset inputs require the renderer asset cache"
-                    .to_string(),
-            );
-        };
-        for input in &self.asset_inputs {
-            let current = asset_fingerprint(cache, &input.source)?;
-            if current != input.fingerprint {
-                return Err(format!(
-                    "static background reuse: asset bytes changed for {:?}",
-                    input.source
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn render_inner(
-        &mut self,
+        &self,
         scene: &Scene,
         index: u32,
         external_assets: Option<&mut ImageAssetCache>,
     ) -> Result<Frame, String> {
         validate_frame_index(scene, index)?;
         self.validate_scene_identity(scene)?;
-        self.validate_asset_inputs()?;
         let mut frame = copy_frame_checked(&self.background)
             .map_err(|err| format!("static background reuse copy: {err}"))?;
         let suffix = &scene.nodes[self.static_layers..];
         let static_layers = self.static_layers;
-        if let Some(cache) = self.asset_cache.as_mut() {
-            let mut assets = AssetResolver::with_cache(cache);
+        if let Some(cache) = external_assets {
             render_nodes(
                 suffix,
                 &mut frame,
@@ -1395,23 +1228,9 @@ impl StaticBackgroundRenderer {
                 index,
                 "nodes",
                 static_layers,
-                &mut assets,
-            )?;
-        } else if let Some(cache) = external_assets {
-            let mut assets = AssetResolver::with_cache(cache);
-            render_nodes(
-                suffix,
-                &mut frame,
-                0,
-                0,
-                &RenderContext::root(),
-                index,
-                "nodes",
-                static_layers,
-                &mut assets,
+                &mut AssetResolver::with_cache(cache),
             )?;
         } else {
-            let mut assets = AssetResolver::without_assets();
             render_nodes(
                 suffix,
                 &mut frame,
@@ -1421,30 +1240,22 @@ impl StaticBackgroundRenderer {
                 index,
                 "nodes",
                 static_layers,
-                &mut assets,
+                &mut AssetResolver::without_assets(),
             )?;
         }
-        self.validate_asset_inputs()?;
         Ok(frame)
     }
 
-    /// Render one frame using cached static background pixels.
-    ///
-    /// If this renderer owns an asset cache, dynamic suffix images use that
-    /// cache as well. Otherwise they require [`Self::render_frame_with_assets`].
-    /// Frame indexes and scene identity are validated exactly before reuse.
-    pub fn render_frame(&mut self, scene: &Scene, index: u32) -> Result<Frame, String> {
+    /// Render one frame using cached static background pixels. Dynamic suffix
+    /// image nodes require [`Self::render_frame_with_assets`].
+    pub fn render_frame(&self, scene: &Scene, index: u32) -> Result<Frame, String> {
         self.render_inner(scene, index, None)
     }
 
     /// Render one frame using cached static background pixels and asset input
     /// for dynamic suffix image nodes.
-    ///
-    /// A renderer built with an asset root always uses its owned cache so all
-    /// image generations in the frame stay consistent; the passed cache is used
-    /// only by renderers built without an asset root.
     pub fn render_frame_with_assets(
-        &mut self,
+        &self,
         scene: &Scene,
         index: u32,
         assets: &mut ImageAssetCache,
