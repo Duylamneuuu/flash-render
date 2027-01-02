@@ -348,6 +348,175 @@ pub fn measure_text(text: &str) -> TextMetrics {
     }
 }
 
+/// Horizontal alignment inside a layout container.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+/// One visual line produced by deterministic text layout.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LayoutLine {
+    /// Visual-line text after wrapping. Spaces consumed at a wrap point are
+    /// omitted, matching normal word-wrap separator behavior.
+    pub text: String,
+    /// Bitmap advance width of this visual line in unscaled pixels.
+    pub advance_width: u32,
+    /// Horizontal offset from the left edge of the layout container.
+    pub x_offset: u32,
+}
+
+/// Deterministic wrapped and aligned text layout in unscaled bitmap pixels.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TextLayout {
+    pub lines: Vec<LayoutLine>,
+    /// Width of the alignment container. This is the explicit wrap width when
+    /// present, otherwise the maximum unwrapped advance width.
+    pub container_width: u32,
+    /// Maximum visual-line advance width before alignment padding.
+    pub max_advance_width: u32,
+    /// Total bitmap height using the same rule as [`measure_text`].
+    pub height: u32,
+}
+
+fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() {
+        return Ok(vec![String::new()]);
+    }
+    if width == 0 {
+        return Err("wrap width must be greater than zero for non-empty text".to_string());
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut cursor = 0usize;
+    let mut line_width = 0u32;
+    let mut last_wrap_space = None;
+    let mut seen_non_space = false;
+
+    while cursor < chars.len() {
+        let value = chars[cursor];
+        let advance = u32::from(glyph_metrics(value).advance);
+        if line_width + advance <= width {
+            if value == ' ' {
+                if seen_non_space {
+                    last_wrap_space = Some(cursor);
+                }
+            } else {
+                seen_non_space = true;
+            }
+            line_width += advance;
+            cursor += 1;
+            continue;
+        }
+
+        if advance > width {
+            return Err(format!(
+                "wrap width {width} is narrower than one glyph advance {advance}"
+            ));
+        }
+
+        if let Some(space_index) = last_wrap_space {
+            let mut end = space_index;
+            while end > start && chars[end - 1] == ' ' {
+                end -= 1;
+            }
+            lines.push(chars[start..end].iter().collect());
+
+            let mut next_start = space_index;
+            while next_start < chars.len() && chars[next_start] == ' ' {
+                next_start += 1;
+            }
+            start = next_start;
+            cursor = next_start;
+        } else {
+            if cursor == start {
+                return Err(format!(
+                    "wrap width {width} is narrower than one glyph advance {advance}"
+                ));
+            }
+            lines.push(chars[start..cursor].iter().collect());
+            start = cursor;
+        }
+        line_width = 0;
+        last_wrap_space = None;
+        seen_non_space = false;
+    }
+
+    lines.push(chars[start..].iter().collect());
+    Ok(lines)
+}
+
+/// Wrap and align text in unscaled bitmap pixels.
+///
+/// Explicit `\n` line breaks are always preserved, including empty and
+/// trailing lines. With a wrap width, greedy word wrapping prefers the last
+/// fitting space after non-space content; the separator spaces at that wrap
+/// point are omitted. A word longer than the width is split at the largest
+/// whole-scalar prefix that fits. Without a wrap width, hard lines are used as
+/// written and alignment is relative to their maximum width. Width zero is an
+/// explicit error rather than an unbounded split. Unsupported scalar values
+/// retain their deterministic `?` replacement advance.
+pub fn layout_text(
+    text: &str,
+    wrap_width: Option<u32>,
+    alignment: TextAlignment,
+) -> Result<TextLayout, String> {
+    if wrap_width == Some(0) {
+        return Err("wrap width must be greater than zero".to_string());
+    }
+
+    let mut visual_lines = Vec::new();
+    for hard_line in text.split('\n') {
+        match wrap_width {
+            Some(width) => visual_lines.extend(wrap_hard_line(hard_line, width)?),
+            None => visual_lines.push(
+                hard_line
+                    .strip_suffix('\r')
+                    .unwrap_or(hard_line)
+                    .to_string(),
+            ),
+        }
+    }
+
+    let max_advance_width = visual_lines
+        .iter()
+        .map(|line| measure_line(line).advance_width)
+        .max()
+        .unwrap_or(0);
+    let container_width = wrap_width.unwrap_or(max_advance_width);
+    let line_count = visual_lines.len() as u32;
+    let height = GLYPH_HEIGHT + LINE_ADVANCE * line_count.saturating_sub(1);
+    let lines = visual_lines
+        .into_iter()
+        .map(|text| {
+            let advance_width = measure_line(&text).advance_width;
+            let slack = container_width.saturating_sub(advance_width);
+            let x_offset = match alignment {
+                TextAlignment::Left => 0,
+                TextAlignment::Center => slack / 2,
+                TextAlignment::Right => slack,
+            };
+            LayoutLine {
+                text,
+                advance_width,
+                x_offset,
+            }
+        })
+        .collect();
+
+    Ok(TextLayout {
+        lines,
+        container_width,
+        max_advance_width,
+        height,
+    })
+}
+
 /// Rasterize hard-wrapped bitmap text into `frame` with raw overwrite
 /// semantics.
 ///
