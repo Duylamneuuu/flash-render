@@ -678,6 +678,8 @@ fn scene_aspect_fit(
 
 struct AssetResolver<'a> {
     cache: Option<&'a mut ImageAssetCache>,
+    generation_cache: Option<&'a mut ImageAssetCache>,
+    generation_sources: BTreeSet<String>,
     track_asset_inputs: bool,
     tracked_assets: BTreeMap<String, u64>,
 }
@@ -686,6 +688,8 @@ impl<'a> AssetResolver<'a> {
     fn without_assets() -> AssetResolver<'a> {
         AssetResolver {
             cache: None,
+            generation_cache: None,
+            generation_sources: BTreeSet::new(),
             track_asset_inputs: false,
             tracked_assets: BTreeMap::new(),
         }
@@ -694,6 +698,8 @@ impl<'a> AssetResolver<'a> {
     fn with_cache(cache: &'a mut ImageAssetCache) -> AssetResolver<'a> {
         AssetResolver {
             cache: Some(cache),
+            generation_cache: None,
+            generation_sources: BTreeSet::new(),
             track_asset_inputs: false,
             tracked_assets: BTreeMap::new(),
         }
@@ -702,7 +708,23 @@ impl<'a> AssetResolver<'a> {
     fn with_cache_tracking_inputs(cache: &'a mut ImageAssetCache) -> AssetResolver<'a> {
         AssetResolver {
             cache: Some(cache),
+            generation_cache: None,
+            generation_sources: BTreeSet::new(),
             track_asset_inputs: true,
+            tracked_assets: BTreeMap::new(),
+        }
+    }
+
+    fn with_shared_generation_cache<'b>(
+        &'b mut self,
+        generation_cache: &'b mut ImageAssetCache,
+        generation_sources: BTreeSet<String>,
+    ) -> AssetResolver<'b> {
+        AssetResolver {
+            cache: self.cache.as_deref_mut(),
+            generation_cache: Some(generation_cache),
+            generation_sources,
+            track_asset_inputs: false,
             tracked_assets: BTreeMap::new(),
         }
     }
@@ -718,7 +740,12 @@ impl<'a> AssetResolver<'a> {
         } else {
             None
         };
-        let Some(cache) = self.cache.as_deref_mut() else {
+        let cache = if self.generation_sources.contains(source) {
+            self.generation_cache.as_deref_mut()
+        } else {
+            self.cache.as_deref_mut()
+        };
+        let Some(cache) = cache else {
             return Err(format!(
                 "{path}: image rendering requires an ImageAssetCache; use render_frame_with_assets"
             ));
@@ -1373,12 +1400,17 @@ impl StaticBackgroundRenderer {
         Ok(())
     }
 
-    fn suffix_uses_static_asset(&self, nodes: &[Node]) -> bool {
+    fn shared_static_asset_sources(&self, nodes: &[Node]) -> BTreeSet<String> {
         let mut sources = BTreeSet::new();
         collect_image_sources(nodes, &mut sources);
         sources
             .into_iter()
-            .any(|source| self.asset_inputs.iter().any(|input| input.source == source))
+            .filter(|source| {
+                self.asset_inputs
+                    .iter()
+                    .any(|input| input.source == *source)
+            })
+            .collect()
     }
 
     fn render_inner(
@@ -1393,7 +1425,8 @@ impl StaticBackgroundRenderer {
         let mut frame = copy_frame_checked(&self.background)
             .map_err(|err| format!("static background reuse copy: {err}"))?;
         let suffix = &scene.nodes[self.static_layers..];
-        if self.suffix_uses_static_asset(suffix) {
+        let shared_sources = self.shared_static_asset_sources(suffix);
+        if !shared_sources.is_empty() {
             let Some(root) = assets.project_root() else {
                 return Err(
                     "static background reuse: shared image generation requires an ImageAssetCache"
@@ -1402,7 +1435,8 @@ impl StaticBackgroundRenderer {
             };
             let mut generation_cache = ImageAssetCache::new(root)
                 .map_err(|err| format!("static background shared asset cache: {err}"))?;
-            let mut generation_assets = AssetResolver::with_cache(&mut generation_cache);
+            let mut generation_assets =
+                assets.with_shared_generation_cache(&mut generation_cache, shared_sources);
             render_nodes(
                 suffix,
                 &mut frame,

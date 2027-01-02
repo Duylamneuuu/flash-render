@@ -315,6 +315,41 @@ fn static_image_snapshot_uses_current_bytes_instead_of_stale_caller_cache() {
 }
 
 #[test]
+fn shared_static_source_does_not_bypass_unrelated_cached_images() {
+    let input = scene_json(
+        r##"{"id":"sprite-back","kind":"image","x":1,"y":1,"width":4,"height":2,"source":"assets/sprite.png"},
+            {"id":"sprite-front","kind":"image","x":0,"y":3,"width":3,"height":2,"source":"assets/sprite.png","keys":{"x":[[0,0],[1,1]]}},
+            {"id":"unrelated","kind":"image","x":6,"y":4,"width":2,"height":1,"source":"assets/unrelated.png"}"##,
+        2,
+    );
+    let root = project_root();
+    fs::write(root.join("assets/sprite.png"), sprite_2x1()).unwrap();
+    fs::write(root.join("assets/unrelated.png"), sprite_2x1()).unwrap();
+    let mut cache = ImageAssetCache::new(&root).unwrap();
+    cache
+        .decode_png_cached("assets/unrelated.png")
+        .expect("warm unrelated cache entry");
+    fs::write(root.join("assets/sprite.png"), encode_replacement_sprite()).unwrap();
+
+    let scene = parse(&input).unwrap();
+    let reuse = StaticBackgroundRenderer::with_assets(&scene, &mut cache).unwrap();
+    let before = reuse
+        .render_frame_with_assets(&scene, 0, &mut cache)
+        .unwrap()
+        .bytes()
+        .to_vec();
+    fs::remove_file(root.join("assets/unrelated.png")).unwrap();
+    let after = reuse
+        .render_frame_with_assets(&scene, 0, &mut cache)
+        .expect("unrelated cached image must remain usable after deletion")
+        .bytes()
+        .to_vec();
+    assert_eq!(after, before);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn invalid_frame_indexes_are_rejected_before_reuse() {
     let scene = parse(&moving_overlap_scene()).unwrap();
     let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
