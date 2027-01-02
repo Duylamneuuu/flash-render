@@ -565,13 +565,11 @@ pub fn render_scene_mp4(
 
 fn publish_verified_mp4(staged: &Path, output: &Path) -> Result<(), String> {
     match fs::hard_link(staged, output) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return Err(format!(
-                "parallel MP4 output {} already exists; refusing to overwrite",
-                output.display()
-            ));
-        }
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(format!(
+            "parallel MP4 output {} already exists; refusing to overwrite",
+            output.display()
+        )),
         Err(_) => {
             // FAT32 and some network filesystems do not support hard links.
             // Rename keeps only one copy on disk and cannot leave a partially
