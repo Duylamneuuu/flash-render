@@ -8,6 +8,8 @@
 //! replacement glyph `?` and are counted as replacements.
 
 use crate::canvas::Frame;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 /// Height of one bitmap glyph in pixels.
 pub const GLYPH_HEIGHT: u32 = 7;
@@ -345,6 +347,336 @@ pub fn measure_text(text: &str) -> TextMetrics {
         line_count,
         max_advance_width,
         height,
+    }
+}
+
+/// Horizontal alignment inside a layout container.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+/// One visual line produced by deterministic text layout.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LayoutLine {
+    /// Visual-line text after wrapping. Spaces consumed at a wrap point are
+    /// omitted, matching normal word-wrap separator behavior.
+    pub text: String,
+    /// Bitmap advance width of this visual line in unscaled pixels.
+    pub advance_width: u32,
+    /// Horizontal offset from the left edge of the layout container.
+    pub x_offset: u32,
+}
+
+/// Deterministic wrapped and aligned text layout in unscaled bitmap pixels.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TextLayout {
+    pub lines: Vec<LayoutLine>,
+    /// Width of the alignment container. This is the explicit wrap width when
+    /// present, otherwise the maximum unwrapped advance width.
+    pub container_width: u32,
+    /// Maximum visual-line advance width before alignment padding.
+    pub max_advance_width: u32,
+    /// Total bitmap height using the same rule as [`measure_text`].
+    pub height: u32,
+}
+
+fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() {
+        return Ok(vec![String::new()]);
+    }
+    if width == 0 {
+        return Err("wrap width must be greater than zero for non-empty text".to_string());
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut cursor = 0usize;
+    let mut line_width = 0u32;
+    let mut last_wrap_space = None;
+    let mut seen_non_space = false;
+
+    while cursor < chars.len() {
+        let value = chars[cursor];
+        let advance = u32::from(glyph_metrics(value).advance);
+        if line_width + advance <= width {
+            if value == ' ' {
+                if seen_non_space {
+                    last_wrap_space = Some(cursor);
+                }
+            } else {
+                seen_non_space = true;
+            }
+            line_width += advance;
+            cursor += 1;
+            continue;
+        }
+
+        if advance > width && (value != ' ' || !seen_non_space) {
+            return Err(format!(
+                "wrap width {width} is narrower than one glyph advance {advance}"
+            ));
+        }
+
+        if value == ' ' {
+            if seen_non_space {
+                let mut end = cursor;
+                while end > start && chars[end - 1] == ' ' {
+                    end -= 1;
+                }
+                lines.push(chars[start..end].iter().collect());
+                let mut next_start = cursor;
+                while next_start < chars.len() && chars[next_start] == ' ' {
+                    next_start += 1;
+                }
+                start = next_start;
+                cursor = next_start;
+            } else {
+                lines.push(chars[start..cursor].iter().collect());
+                start = cursor;
+            }
+        } else if let Some(space_index) = last_wrap_space {
+            let mut end = space_index;
+            while end > start && chars[end - 1] == ' ' {
+                end -= 1;
+            }
+            lines.push(chars[start..end].iter().collect());
+
+            let mut next_start = space_index;
+            while next_start < chars.len() && chars[next_start] == ' ' {
+                next_start += 1;
+            }
+            start = next_start;
+            cursor = next_start;
+        } else {
+            if cursor == start {
+                return Err(format!(
+                    "wrap width {width} is narrower than one glyph advance {advance}"
+                ));
+            }
+            lines.push(chars[start..cursor].iter().collect());
+            start = cursor;
+        }
+        line_width = 0;
+        last_wrap_space = None;
+        seen_non_space = false;
+    }
+
+    if start < chars.len() {
+        lines.push(chars[start..].iter().collect());
+    }
+    Ok(lines)
+}
+
+/// Wrap and align text in unscaled bitmap pixels.
+///
+/// Explicit `\n` line breaks are always preserved, including empty and
+/// trailing lines. With a wrap width, greedy word wrapping prefers the last
+/// fitting space after non-space content; the separator spaces at that wrap
+/// point are omitted. A word longer than the width is split at the largest
+/// whole-scalar prefix that fits. Without a wrap width, hard lines are used as
+/// written and alignment is relative to their maximum width. Width zero is an
+/// explicit error rather than an unbounded split. Unsupported scalar values
+/// retain their deterministic `?` replacement advance.
+pub fn layout_text(
+    text: &str,
+    wrap_width: Option<u32>,
+    alignment: TextAlignment,
+) -> Result<TextLayout, String> {
+    if wrap_width == Some(0) {
+        return Err("wrap width must be greater than zero".to_string());
+    }
+
+    let mut visual_lines = Vec::new();
+    for hard_line in text.split('\n') {
+        match wrap_width {
+            Some(width) => visual_lines.extend(wrap_hard_line(hard_line, width)?),
+            None => visual_lines.push(
+                hard_line
+                    .strip_suffix('\r')
+                    .unwrap_or(hard_line)
+                    .to_string(),
+            ),
+        }
+    }
+
+    let max_advance_width = visual_lines
+        .iter()
+        .map(|line| measure_line(line).advance_width)
+        .max()
+        .unwrap_or(0);
+    let container_width = wrap_width.unwrap_or(max_advance_width);
+    let line_count = visual_lines.len() as u32;
+    let height = GLYPH_HEIGHT + LINE_ADVANCE * line_count.saturating_sub(1);
+    let lines = visual_lines
+        .into_iter()
+        .map(|text| {
+            let advance_width = measure_line(&text).advance_width;
+            let slack = container_width.saturating_sub(advance_width);
+            let x_offset = match alignment {
+                TextAlignment::Left => 0,
+                TextAlignment::Center => slack / 2,
+                TextAlignment::Right => slack,
+            };
+            LayoutLine {
+                text,
+                advance_width,
+                x_offset,
+            }
+        })
+        .collect();
+
+    Ok(TextLayout {
+        lines,
+        container_width,
+        max_advance_width,
+        height,
+    })
+}
+
+/// Input for one cached laid-out text run.
+///
+/// `x` and `y` are validated scene positions but intentionally are not part
+/// of the cache identity: translation does not change glyph layout or
+/// metrics. `size` is a positive finite scale in units of the natural bitmap
+/// font size and is part of the identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextRunRequest<'a> {
+    pub text: &'a str,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub wrap_width: Option<u32>,
+    pub alignment: TextAlignment,
+}
+
+/// A scale-specific laid-out text run shared by cache entries.
+///
+/// `layout` remains in unscaled bitmap pixels so callers can combine it with
+/// their own transformed pen position. The scaled aggregate dimensions are
+/// precomputed and checked for finite results. There is deliberately no x/y
+/// position in this value because one run can be reused at every translation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub layout: TextLayout,
+    pub size: f64,
+    pub scaled_max_advance_width: f64,
+    pub scaled_container_width: f64,
+    pub scaled_height: f64,
+}
+
+impl TextRun {
+    fn new(layout: TextLayout, size: f64) -> Result<Self, String> {
+        fn scaled(value: u32, size: f64, name: &str) -> Result<f64, String> {
+            let value = f64::from(value) * size;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(format!("scaled text {name} is not finite"))
+            }
+        }
+
+        Ok(TextRun {
+            scaled_max_advance_width: scaled(layout.max_advance_width, size, "advance width")?,
+            scaled_container_width: scaled(layout.container_width, size, "container width")?,
+            scaled_height: scaled(layout.height, size, "height")?,
+            layout,
+            size,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct TextRunKey {
+    text: String,
+    size_bits: u64,
+    wrap_width: Option<u32>,
+    alignment: u8,
+}
+
+/// Bounded deterministic cache for scale-specific laid-out text runs.
+///
+/// The key contains the text, size, wrap width and alignment, but never the
+/// translation. Entries are shared immutably through `Arc`; eviction only
+/// affects future lookups. At most `capacity` entries are retained, evicting
+/// the oldest inserted entry when full.
+pub struct TextRunCache {
+    capacity: usize,
+    runs: BTreeMap<TextRunKey, Arc<TextRun>>,
+    insertion_order: VecDeque<TextRunKey>,
+}
+
+impl TextRunCache {
+    /// Create an empty cache retaining at most `capacity` entries. Capacity
+    /// zero is valid and computes every request without storing it.
+    pub fn new(capacity: usize) -> Self {
+        TextRunCache {
+            capacity,
+            runs: BTreeMap::new(),
+            insertion_order: VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    fn key(request: TextRunRequest<'_>) -> TextRunKey {
+        let alignment = match request.alignment {
+            TextAlignment::Left => 0,
+            TextAlignment::Center => 1,
+            TextAlignment::Right => 2,
+        };
+        TextRunKey {
+            text: request.text.to_string(),
+            size_bits: request.size.to_bits(),
+            wrap_width: request.wrap_width,
+            alignment,
+        }
+    }
+
+    /// Return a shared run for `request`, laying it out once per cache key.
+    ///
+    /// Changing text, size, wrap width or alignment uses a different key and
+    /// therefore lays out a fresh run. Changing only x/y reuses the exact
+    /// same shared value and metrics. Invalid input is rejected before it can
+    /// populate the cache.
+    pub fn get_or_layout(&mut self, request: TextRunRequest<'_>) -> Result<Arc<TextRun>, String> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err("text translation must be finite".to_string());
+        }
+        if !request.size.is_finite() || request.size <= 0.0 {
+            return Err("text size must be finite and greater than zero".to_string());
+        }
+
+        let key = Self::key(request);
+        if let Some(run) = self.runs.get(&key) {
+            return Ok(Arc::clone(run));
+        }
+
+        let layout = layout_text(request.text, request.wrap_width, request.alignment)?;
+        let run = Arc::new(TextRun::new(layout, request.size)?);
+        if self.capacity == 0 {
+            return Ok(run);
+        }
+
+        while self.runs.len() >= self.capacity {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.runs.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.runs.insert(key, Arc::clone(&run));
+        Ok(run)
     }
 }
 
