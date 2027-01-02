@@ -9,7 +9,7 @@ use crate::blend;
 use crate::canvas::{Frame, MAX_AXIS, MAX_PIXELS};
 use crate::color;
 use crate::geometry::{AffineTransform, FloatRect, Rect};
-use crate::image::{aspect_fit, ImageAssetCache};
+use crate::image::ImageAssetCache;
 use crate::motion::{self, GroupTimeTransform, RepeatRange};
 use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
 use crate::text::{
@@ -626,24 +626,48 @@ fn scaled_frame_pixel(
     if output_width == 0 || output_height == 0 {
         return None;
     }
-    let output_x = (local_x - x).floor();
-    let output_y = (local_y - y).floor();
-    if output_x < 0.0
-        || output_y < 0.0
-        || output_x >= f64::from(output_width)
-        || output_y >= f64::from(output_height)
-    {
+    let width = f64::from(output_width);
+    let height = f64::from(output_height);
+    if local_x < x || local_y < y || local_x >= x + width || local_y >= y + height {
         return None;
     }
-    let output_x = output_x as u32;
-    let output_y = output_y as u32;
-    let source_x = (((u64::from(output_x) * 2 + 1) * u64::from(source.width()))
-        / (2 * u64::from(output_width))) as u32;
-    let source_y = (((u64::from(output_y) * 2 + 1) * u64::from(source.height()))
-        / (2 * u64::from(output_height))) as u32;
+    let source_x = ((local_x - x) / width * f64::from(source.width())).floor() as u32;
+    let source_y = ((local_y - y) / height * f64::from(source.height())).floor() as u32;
     source
         .pixel(source_x, source_y)
         .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+}
+
+/// Aspect-fit without imposing frame-allocation axis limits on the scene-space
+/// destination box. Rasterization never allocates the box; only its visible
+/// intersection with the viewport is scanned.
+fn scene_aspect_fit(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> crate::image::Fit {
+    let source_width = u128::from(source_width);
+    let source_height = u128::from(source_height);
+    let target_width = u128::from(target_width);
+    let target_height = u128::from(target_height);
+    let (width, height) = if target_width * source_height <= target_height * source_width {
+        (
+            target_width,
+            (target_width * source_height / source_width).max(1),
+        )
+    } else {
+        (
+            (target_height * source_width / source_height).max(1),
+            target_height,
+        )
+    };
+    crate::image::Fit {
+        x: ((target_width - width) / 2) as u32,
+        y: ((target_height - height) / 2) as u32,
+        width: width as u32,
+        height: height as u32,
+    }
 }
 
 struct AssetResolver<'a> {
@@ -705,13 +729,17 @@ fn prepare_text(
             "{path}.size: text size must be finite and positive"
         ));
     }
-    let explicit_width = node
-        .width
-        .map(|width| {
-            animated_value(width, node.keys.get("width"), frame_index)
-                .map_err(|err| format!("{path}.width: {err}"))
-        })
-        .transpose()?;
+    let explicit_width = match (node.width, node.keys.get("width")) {
+        (Some(width), keys) => Some(
+            animated_value(width, keys, frame_index)
+                .map_err(|err| format!("{path}.width: {err}"))?,
+        ),
+        (None, Some(keys)) => Some(
+            animated_value(0.0, Some(keys), frame_index)
+                .map_err(|err| format!("{path}.width: {err}"))?,
+        ),
+        (None, None) => None,
+    };
     let wrap_width = explicit_width.map(|width| {
         let unscaled = (width / size).floor().max(1.0);
         if unscaled >= f64::from(u32::MAX) {
@@ -725,8 +753,12 @@ fn prepare_text(
         TextAlign::Center => TextAlignment::Center,
         TextAlign::Right => TextAlignment::Right,
     };
-    let layout = layout_text(&node.text, wrap_width, alignment)
-        .map_err(|err| format!("{path}.text: {err}"))?;
+    let layout = if explicit_width == Some(0.0) || node.text.is_empty() {
+        layout_text("", None, alignment).expect("empty unwrapped text layout cannot fail")
+    } else {
+        layout_text(&node.text, wrap_width, alignment)
+            .map_err(|err| format!("{path}.text: {err}"))?
+    };
     let fill = color::parse_hex(&node.fill).map_err(|err| format!("{path}.fill: {err}"))?;
     Ok(PreparedText {
         layout,
@@ -926,8 +958,7 @@ fn render_nodes(
                     continue;
                 }
                 let source = assets.decode(&image_node.source, &format!("{base_path}.source"))?;
-                let fit = aspect_fit(source.width(), source.height(), width, height)
-                    .map_err(|err| format!("{base_path}.width: {err}"))?;
+                let fit = scene_aspect_fit(source.width(), source.height(), width, height);
                 let fit_x = x + f64::from(fit.x);
                 let fit_y = y + f64::from(fit.y);
                 let shape =

@@ -171,3 +171,89 @@ fn huge_text_alignment_width_does_not_force_huge_raster_allocation() {
     let frame = render_frame(&scene, 0).unwrap();
     assert_eq!(pixel(&frame, 0, 0), [0, 0, 255, 255]);
 }
+
+#[test]
+fn zero_width_caption_is_omitted_instead_of_aborting() {
+    let input = scene(
+        r##"{"id":"caption","kind":"text","x":0,"y":0,"text":"H","fill":"#FFFFFF","size":1,
+             "width":0,"align":"left"}"##,
+        1,
+    );
+    let scene = parse(&input).unwrap();
+    let frame = render_frame(&scene, 0).unwrap();
+    assert_eq!(pixel(&frame, 0, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn width_keyframes_apply_without_base_width() {
+    let input = r##"{
+      "version":1,"width":10,"height":12,"fps":24,"frames":2,"background":"#0000FF",
+      "nodes":[
+        {"id":"caption","kind":"text","x":0,"y":0,"text":"H H","fill":"#FFFFFF","size":1,
+         "align":"left","keys":{"width":[[0,6],[1,18]]}}
+      ]
+    }"##;
+    let scene = parse(input).unwrap();
+    let wrapped = render_frame(&scene, 0).unwrap();
+    assert_eq!(pixel(&wrapped, 0, 9), [255, 255, 255, 255]);
+    let unwrapped = render_frame(&scene, 1).unwrap();
+    assert_eq!(pixel(&unwrapped, 0, 9), [0, 0, 255, 255]);
+}
+
+fn sprite_4x1() -> Vec<u8> {
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, 4, 1);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                255, 255, 255, 255, // white
+            ])
+            .unwrap();
+    }
+    encoded
+}
+
+#[test]
+fn oversized_sprite_boxes_are_clipped_without_aborting() {
+    let input = scene(
+        r##"{"id":"back","kind":"rect","x":0,"y":0,"width":10,"height":6,"fill":"#000000"},
+            {"id":"sprite","kind":"image","x":-4999,"y":1,"width":10000,"height":1,
+              "source":"assets/sprite.png"}"##,
+        1,
+    );
+    let root = project_root("oversized-sprite");
+    fs::write(root.join("assets/sprite.png"), sprite_2x1()).unwrap();
+    let mut cache = ImageAssetCache::new(&root).unwrap();
+    let scene = parse(&input).unwrap();
+    let frame = render_frame_with_assets(&scene, 0, &mut cache).unwrap();
+    assert_eq!(pixel(&frame, 0, 1), [128, 0, 0, 255]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn magnified_sprite_sampling_preserves_source_detail() {
+    let input = scene(
+        r##"{"id":"zoom","kind":"group","x":0,"y":0,"width":4,"height":4,
+              "transform":{"a":4,"b":0,"c":0,"d":4,"e":0,"f":0},"children":[
+              {"id":"sprite","kind":"image","x":0,"y":0,"width":1,"height":1,
+                "source":"assets/detail.png"}
+            ]}"##,
+        1,
+    );
+    let root = project_root("magnified-sprite");
+    fs::write(root.join("assets/detail.png"), sprite_4x1()).unwrap();
+    let mut cache = ImageAssetCache::new(&root).unwrap();
+    let scene = parse(&input).unwrap();
+    let frame = render_frame_with_assets(&scene, 0, &mut cache).unwrap();
+    assert_eq!(pixel(&frame, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 0), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 3, 0), [255, 255, 255, 255]);
+    let _ = fs::remove_dir_all(root);
+}
