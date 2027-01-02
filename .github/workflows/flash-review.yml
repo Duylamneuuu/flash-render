@@ -1,0 +1,21 @@
+name: FLASH review signal
+on:
+  pull_request_review:
+    types: [submitted]
+permissions: {}
+jobs:
+  signal:
+    if: >-
+      github.repository == 'Duylamneuuu/flash-render' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.pull_request.user.id == 376420759 &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.id == 1518313507 &&
+      startsWith(github.event.pull_request.head.ref, 'flash/') &&
+      github.event.review.commit_id == github.event.pull_request.head.sha &&
+      ((github.event.review.user.id == 241148414 && github.event.review.state == 'approved') ||
+       github.event.review.user.id == 158243242)
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo 'Recheck the current PR on trusted main.'
