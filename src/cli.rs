@@ -7,11 +7,13 @@
 
 use crate::{bootstrap, encode, inspect, raster, scene};
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Process exit status reserved for invalid command-line arguments or scenes.
 pub const INVALID_ARGUMENTS_EXIT_CODE: u8 = 2;
@@ -338,19 +340,23 @@ fn unknown_flag(command: &str, flag: &str) -> ParseError {
 enum RunFailure {
     Invalid(String),
     Runtime(String),
+    SilentInvalid,
 }
 
 impl RunFailure {
     fn exit_code(&self) -> ExitCode {
         match self {
-            RunFailure::Invalid(_) => ExitCode::from(INVALID_ARGUMENTS_EXIT_CODE),
+            RunFailure::Invalid(_) | RunFailure::SilentInvalid => {
+                ExitCode::from(INVALID_ARGUMENTS_EXIT_CODE)
+            }
             RunFailure::Runtime(_) => ExitCode::FAILURE,
         }
     }
 
-    fn message(&self) -> &str {
+    fn message(&self) -> Option<&str> {
         match self {
-            RunFailure::Invalid(message) | RunFailure::Runtime(message) => message,
+            RunFailure::Invalid(message) | RunFailure::Runtime(message) => Some(message),
+            RunFailure::SilentInvalid => None,
         }
     }
 }
@@ -402,7 +408,9 @@ where
         ParsedInvocation::Command(command) => match run_command(command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{}", error.message());
+                if let Some(message) = error.message() {
+                    eprintln!("{message}");
+                }
                 error.exit_code()
             }
         },
@@ -457,6 +465,7 @@ fn run_frame(args: FrameArgs) -> Result<(), RunFailure> {
 fn run_render(args: RenderArgs) -> Result<(), RunFailure> {
     let input = read_scene(&args.scene)?;
     let document = parse_scene_input(&input)?;
+    validate_mp4_output_path(&args.output)?;
     let export =
         encode::RawVideoExport::new(document.width, document.height, document.fps, &args.output)
             .map_err(|error| invalid(format!("error: {error}")))?;
@@ -501,6 +510,8 @@ fn run_inspect(args: InspectArgs) -> Result<(), RunFailure> {
     }
     if inspection.valid() {
         Ok(())
+    } else if args.json {
+        Err(RunFailure::SilentInvalid)
     } else {
         let diagnostic = inspection
             .diagnostics()
@@ -514,8 +525,59 @@ fn run_inspect(args: InspectArgs) -> Result<(), RunFailure> {
     }
 }
 
+fn validate_mp4_output_path(path: &Path) -> Result<(), RunFailure> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if extension.as_deref() == Some("mp4") {
+        Ok(())
+    } else {
+        Err(invalid(
+            "error: render output path must use the .mp4 extension",
+        ))
+    }
+}
+
+static PNG_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn write_png_frame(frame: &crate::canvas::Frame, output: &Path) -> Result<(), String> {
-    let file = fs::File::create(output).map_err(|error| format!("create failed: {error}"))?;
+    for _ in 0..100 {
+        let sequence = PNG_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staged = staged_png_path(output, sequence)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+        {
+            Ok(file) => {
+                let result = write_png_encoded(frame, file).and_then(|()| {
+                    fs::rename(&staged, output)
+                        .map_err(|error| format!("publish rename failed: {error}"))
+                });
+                if result.is_err() {
+                    let _ = fs::remove_file(&staged);
+                }
+                return result;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("staged create failed: {error}")),
+        }
+    }
+    Err("staged create failed: too many temporary path collisions".to_string())
+}
+
+fn staged_png_path(output: &Path, sequence: u64) -> Result<PathBuf, String> {
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| "png output path must include a file name".to_string())?;
+    let mut staged = OsString::from(".");
+    staged.push(file_name);
+    staged.push(format!(".tmp-{}-{sequence}", process::id()));
+    Ok(output.with_file_name(staged))
+}
+
+fn write_png_encoded(frame: &crate::canvas::Frame, file: fs::File) -> Result<(), String> {
     let mut encoder = png::Encoder::new(file, frame.width(), frame.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);

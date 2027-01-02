@@ -39,6 +39,7 @@ fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
 fn frame_command_runs_demo_to_a_png_with_exact_probe_pixel() {
     let root = test_root("frame");
     let output = root.join("frame 12.png");
+    fs::write(&output, b"previous complete image").unwrap();
     let output_text = output.to_str().unwrap();
     let result = run_flash(&["frame", &demo_scene(), "--at", "12", "-o", output_text]);
 
@@ -57,6 +58,7 @@ fn frame_command_runs_demo_to_a_png_with_exact_probe_pixel() {
     assert_eq!((width, height), (160, 90));
     let probe = (37 * 160 + 75) * 4;
     assert_eq!(&bytes[probe..probe + 4], &[255, 168, 38, 255]);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -96,6 +98,10 @@ fn inspect_json_reports_success_and_invalid_scene_status() {
     .unwrap();
     let invalid = run_flash(&["inspect", bad.to_str().unwrap(), "--json"]);
     assert_eq!(invalid.status.code(), Some(2));
+    assert!(
+        invalid.stderr.is_empty(),
+        "stderr must stay empty in JSON mode"
+    );
     let stdout = String::from_utf8(invalid.stdout).unwrap();
     assert!(stdout.contains("\"valid\":false"), "{stdout}");
     assert!(stdout.contains("resource-limit"), "{stdout}");
@@ -137,6 +143,12 @@ fn bad_input_and_invalid_arguments_exit_with_status_two() {
 
     let invalid_args = run_flash(&["frame", &demo_scene(), "--at", "-1", "-o", "frame.png"]);
     assert_eq!(invalid_args.status.code(), Some(2));
+
+    let mov_output = root.join("not mp4.mov");
+    let non_mp4 = run_flash(&["render", &demo_scene(), "-o", mov_output.to_str().unwrap()]);
+    assert_eq!(non_mp4.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&non_mp4.stderr).contains(".mp4 extension"));
+    assert!(!mov_output.exists());
     let _ = fs::remove_dir_all(root);
 }
 
