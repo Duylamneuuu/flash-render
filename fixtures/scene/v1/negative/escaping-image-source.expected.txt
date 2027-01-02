@@ -1,0 +1,1 @@
+nodes[0].source: asset path must not escape the project root

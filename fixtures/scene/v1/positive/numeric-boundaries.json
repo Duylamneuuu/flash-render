@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "width": 4096,
+  "height": 4096,
+  "fps": 240,
+  "frames": 1,
+  "background": "#00000000",
+  "nodes": [
+    {
+      "id": "timeline-min",
+      "kind": "group",
+      "x": -0.0,
+      "y": 0,
+      "width": 0,
+      "height": 0,
+      "opacity": 0,
+      "offset": -9223372036854775808,
+      "children": []
+    },
+    {
+      "id": "timeline-max",
+      "kind": "group",
+      "x": 0,
+      "y": 0,
+      "width": 0,
+      "height": 0,
+      "opacity": 1,
+      "offset": 9223372036854775807,
+      "children": []
+    }
+  ]
+}

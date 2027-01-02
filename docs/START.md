@@ -19,6 +19,14 @@ Bốn phiên A, B, C, D ngang quyền dùng Ubuntu mặc định và Free. Mỗi
 - Tùy chọn --land chỉ dành cho worker tin cậy được phép merge. Đây là quy ước vận hành và kiểm tra phía client, không thay thế quyền GitHub hay branch protection.
 ## FLASH Worker cloud
 
+When native review is absent, trusted main also accepts a fresh Ed25519 PASS
+from the independent reviewer via the configured relay on a scoped App PR.
+The relay posts a COMMENT on the current commit. The signal just requests
+another check. Both SHAs, signature, CI, review state and scope are verified
+by the cloud workflow. A BLOCK requires a new head and independent review.
+Workers read signed feedback with review_inbox.py on their own wake.
+Do not reuse a receipt after syncing main. No worker needs the App private key.
+
 For a card explicitly assigned to the cloud PR path, finish and push via worker.py, then submit the official issue number, card and exact head to the owner. Do not use ship.py on that path. The owner can dispatch from main with:
 
     gh workflow run flash-cloud.yml --ref main -f card=2-canvas -f issue=16 -f head=<full-sha>

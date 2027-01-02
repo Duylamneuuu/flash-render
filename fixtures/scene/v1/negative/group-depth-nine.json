@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "width": 160,
+  "height": 90,
+  "fps": 24,
+  "frames": 48,
+  "background": "#0E1420",
+  "nodes": [
+    {
+      "id": "g9",
+      "kind": "group",
+      "x": 0,
+      "y": 0,
+      "width": 1,
+      "height": 1,
+      "children": [
+        {
+          "id": "g8",
+          "kind": "group",
+          "x": 0,
+          "y": 0,
+          "width": 1,
+          "height": 1,
+          "children": [
+            {
+              "id": "g7",
+              "kind": "group",
+              "x": 0,
+              "y": 0,
+              "width": 1,
+              "height": 1,
+              "children": [
+                {
+                  "id": "g6",
+                  "kind": "group",
+                  "x": 0,
+                  "y": 0,
+                  "width": 1,
+                  "height": 1,
+                  "children": [
+                    {
+                      "id": "g5",
+                      "kind": "group",
+                      "x": 0,
+                      "y": 0,
+                      "width": 1,
+                      "height": 1,
+                      "children": [
+                        {
+                          "id": "g4",
+                          "kind": "group",
+                          "x": 0,
+                          "y": 0,
+                          "width": 1,
+                          "height": 1,
+                          "children": [
+                            {
+                              "id": "g3",
+                              "kind": "group",
+                              "x": 0,
+                              "y": 0,
+                              "width": 1,
+                              "height": 1,
+                              "children": [
+                                {
+                                  "id": "g2",
+                                  "kind": "group",
+                                  "x": 0,
+                                  "y": 0,
+                                  "width": 1,
+                                  "height": 1,
+                                  "children": [
+                                    {
+                                      "id": "g1",
+                                      "kind": "group",
+                                      "x": 0,
+                                      "y": 0,
+                                      "width": 1,
+                                      "height": 1,
+                                      "children": [
+                                        {
+                                          "id": "leaf",
+                                          "kind": "rect",
+                                          "x": 0,
+                                          "y": 0,
+                                          "width": 1,
+                                          "height": 1,
+                                          "fill": "#FFFFFF"
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

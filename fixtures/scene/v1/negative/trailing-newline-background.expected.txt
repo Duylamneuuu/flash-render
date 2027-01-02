@@ -1,0 +1,1 @@
+background: malformed color: hex color must contain 6 or 8 digits, got 7

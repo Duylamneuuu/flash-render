@@ -1,13 +1,16 @@
-//! Bounded PNG decoding, RGBA image scaling, and aspect-preserving fit math.
+//! Bounded PNG decoding, RGBA image scaling, preview downsampling, and fit math.
 //!
 //! Scaling operates on tightly packed straight RGBA8 bytes in row-major order.
-//! Nearest-neighbor sampling uses destination pixel centers. Aspect fitting
-//! centers the largest integer-sized rectangle that fits inside the target
-//! without exceeding either target axis.
+//! Nearest-neighbor sampling uses destination pixel centers. Preview
+//! downsampling uses exact area-weighted premultiplied-alpha box filtering.
+//! Aspect fitting centers the largest integer-sized rectangle that fits inside
+//! the target without exceeding either target axis.
 
 use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
 use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -372,6 +375,180 @@ impl ImageAssetCache {
     }
 }
 
+fn scaled_asset_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(bytes.len() as u64);
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ScaledAssetKey {
+    source: String,
+    output_width: u32,
+    output_height: u32,
+    asset_fingerprint: u64,
+}
+
+struct ScaledAssetEntry {
+    pixels: Arc<[u8]>,
+    byte_len: usize,
+    last_used: u64,
+}
+
+/// Project-rooted, byte-limited least-recently-used cache for scaled PNG pixels.
+///
+/// Every request validates the same portable source path rules as
+/// [`ImageAssetCache`] and reads the current asset bytes before reuse. The
+/// cache key includes the exact output dimensions and a process-local content
+/// fingerprint, so replacing a same-name asset misses rather than reusing
+/// pixels from the old bytes. Decode and scale errors are not cached. Entries
+/// that cannot fit in the configured byte budget are returned once but not
+/// retained. The fingerprint is a cache identity, not a cryptographic proof;
+/// callers requiring cryptographic integrity must validate assets separately.
+pub struct ScaledImageCache {
+    assets: ImageAssetCache,
+    max_scaled_bytes: usize,
+    scaled: HashMap<ScaledAssetKey, ScaledAssetEntry>,
+    total_scaled_bytes: usize,
+    use_clock: u64,
+}
+
+impl ScaledImageCache {
+    /// Create a scaled-image cache rooted at an existing project directory.
+    ///
+    /// `max_scaled_bytes` is a hard cap for retained scaled RGBA pixels. A zero
+    /// cap disables retention while still decoding and scaling each request.
+    pub fn new(root: impl AsRef<Path>, max_scaled_bytes: usize) -> Result<Self, String> {
+        Ok(ScaledImageCache {
+            assets: ImageAssetCache::new(root)?,
+            max_scaled_bytes,
+            scaled: HashMap::new(),
+            total_scaled_bytes: 0,
+            use_clock: 0,
+        })
+    }
+
+    /// Canonical project root used by this cache.
+    pub fn root(&self) -> &Path {
+        self.assets.root()
+    }
+
+    /// Maximum scaled RGBA bytes this cache may retain.
+    pub fn max_scaled_bytes(&self) -> usize {
+        self.max_scaled_bytes
+    }
+
+    /// Number of scaled variants currently retained.
+    pub fn cached_len(&self) -> usize {
+        self.scaled.len()
+    }
+
+    /// Exact scaled RGBA bytes currently retained.
+    pub fn cached_bytes(&self) -> usize {
+        self.total_scaled_bytes
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.use_clock
+    }
+
+    fn remove_stale_source_entries(&mut self, source: &str, current_fingerprint: u64) {
+        let stale: Vec<ScaledAssetKey> = self
+            .scaled
+            .keys()
+            .filter(|key| key.source == source && key.asset_fingerprint != current_fingerprint)
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(entry) = self.scaled.remove(&key) {
+                self.total_scaled_bytes -= entry.byte_len;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self
+            .scaled
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        if let Some(entry) = self.scaled.remove(&oldest) {
+            self.total_scaled_bytes -= entry.byte_len;
+        }
+        true
+    }
+
+    /// Decode and scale a project-relative PNG, reusing an exact scaled variant.
+    ///
+    /// The returned bytes are tightly packed straight RGBA8 in row-major order
+    /// and have length `output_width * output_height * 4`. Repeated requests
+    /// for unchanged bytes and dimensions share one immutable allocation until
+    /// eviction. The output dimensions are validated before filesystem I/O or
+    /// allocation. Replacing an asset invalidates all retained scaled variants
+    /// of its old bytes, including sizes other than the current request.
+    pub fn scaled_png_cached(
+        &mut self,
+        source: &str,
+        output_width: u32,
+        output_height: u32,
+    ) -> Result<Arc<[u8]>, String> {
+        validate_project_asset_path(source)?;
+        rgba_len(output_width, output_height, "scaled output")?;
+        let path = self.assets.resolve_asset_path(source)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("asset path {source:?} read failed: {err}"))?;
+        let asset_fingerprint = scaled_asset_fingerprint(&bytes);
+        self.remove_stale_source_entries(source, asset_fingerprint);
+
+        let key = ScaledAssetKey {
+            source: source.to_string(),
+            output_width,
+            output_height,
+            asset_fingerprint,
+        };
+        let used = self.tick();
+        if let Some(entry) = self.scaled.get_mut(&key) {
+            entry.last_used = used;
+            return Ok(Arc::clone(&entry.pixels));
+        }
+
+        let frame = decode_png_rgba(&bytes)
+            .map_err(|err| format!("asset path {source:?} decode failed: {err}"))?;
+        let scaled = scale_nearest_rgba(
+            frame.bytes(),
+            frame.width(),
+            frame.height(),
+            output_width,
+            output_height,
+        )
+        .map_err(|err| format!("asset path {source:?} scale failed: {err}"))?;
+        let byte_len = scaled.len();
+        let pixels: Arc<[u8]> = Arc::from(scaled);
+
+        if byte_len <= self.max_scaled_bytes {
+            while self.total_scaled_bytes > self.max_scaled_bytes.saturating_sub(byte_len)
+                && self.evict_oldest()
+            {}
+            self.scaled.insert(
+                key,
+                ScaledAssetEntry {
+                    pixels: Arc::clone(&pixels),
+                    byte_len,
+                    last_used: used,
+                },
+            );
+            self.total_scaled_bytes += byte_len;
+        }
+        debug_assert!(self.total_scaled_bytes <= self.max_scaled_bytes);
+        Ok(pixels)
+    }
+}
+
 /// Decode a non-animated PNG asset into a bounded tightly packed RGBA8 frame.
 ///
 /// Dimensions are checked against the canvas axis and pixel-count limits before
@@ -480,6 +657,195 @@ pub fn scale_nearest_rgba(
         }
     }
     Ok(output)
+}
+
+/// RGBA pixels produced by bounded preview downsampling.
+///
+/// Bytes are tightly packed straight RGBA8 in row-major order and always have
+/// length `width * height * 4`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl PreviewImage {
+    /// Preview width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Preview height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Tightly packed straight RGBA8 preview bytes in row-major order.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+fn preview_dimensions(
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32), String> {
+    validate_dimensions(source_width, source_height, "source")?;
+    validate_dimensions(max_width, max_height, "preview bound")?;
+    if source_width <= max_width && source_height <= max_height {
+        return Ok((source_width, source_height));
+    }
+
+    let source_width64 = u64::from(source_width);
+    let source_height64 = u64::from(source_height);
+    let max_width64 = u64::from(max_width);
+    let max_height64 = u64::from(max_height);
+    let (width, height) = if max_width64 * source_height64 <= max_height64 * source_width64 {
+        (
+            max_width64,
+            (max_width64 * source_height64 / source_width64).max(1),
+        )
+    } else {
+        (
+            (max_height64 * source_width64 / source_height64).max(1),
+            max_height64,
+        )
+    };
+    debug_assert!(width <= max_width64);
+    debug_assert!(height <= max_height64);
+    Ok((width as u32, height as u32))
+}
+
+fn rounded_ratio_u8(sum: u128, denominator: u128) -> u8 {
+    debug_assert!(denominator > 0);
+    let rounded = (sum + denominator / 2) / denominator;
+    debug_assert!(rounded <= u128::from(u8::MAX));
+    rounded as u8
+}
+
+/// Downsample tightly packed RGBA8 pixels into a bounded aspect-preserving preview.
+///
+/// The result never upscales: when the source already fits inside
+/// `max_width` and `max_height`, its dimensions and bytes are copied unchanged.
+/// Otherwise the largest integer-sized rectangle with the source aspect ratio
+/// that fits inside those bounds is used; fractional dimensions round down,
+/// except that a valid non-empty input always produces at least one pixel on
+/// each axis. The bounds and output use the same axis and pixel-count limits
+/// as canvas frames, and allocation happens only after all dimensions and the
+/// exact source byte length are validated.
+///
+/// Filtering is exact area-weighted box filtering in premultiplied alpha. Each
+/// output pixel covers the corresponding fractional source rectangle, including
+/// partial edge coverage. Alpha is the coverage-weighted mean rounded to the
+/// nearest integer, with exact halves rounded up. Color channels are first
+/// coverage-and-alpha weighted, then unpremultiplied by the same alpha weight
+/// and rounded with the same rule. When filtering emits alpha zero, the whole
+/// output pixel is canonical transparent black `[0, 0, 0, 0]`, even when a
+/// small nonzero alpha weight rounded down to zero. Colors from fully
+/// transparent input pixels cannot bleed into transparent edges. This
+/// canonicalization applies only to actual filtering: the validated no-resize
+/// path copies input bytes exactly, including color channels whose alpha is zero.
+pub fn downsample_preview_rgba(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> Result<PreviewImage, String> {
+    let source_len = rgba_len(source_width, source_height, "source")?;
+    if source.len() != source_len {
+        return Err(format!(
+            "source byte length {} does not match expected {source_len}",
+            source.len()
+        ));
+    }
+    rgba_len(max_width, max_height, "preview bound")?;
+    let (output_width, output_height) =
+        preview_dimensions(source_width, source_height, max_width, max_height)?;
+    if output_width == source_width && output_height == source_height {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(source.len()).map_err(|err| {
+            format!(
+                "preview copy allocation failed for {} bytes: {err}",
+                source.len()
+            )
+        })?;
+        pixels.extend_from_slice(source);
+        return Ok(PreviewImage {
+            width: output_width,
+            height: output_height,
+            pixels,
+        });
+    }
+    let output_len = rgba_len(output_width, output_height, "preview output")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|err| format!("preview output allocation failed for {output_len} bytes: {err}"))?;
+    output.resize(output_len, 0);
+
+    let source_width64 = u64::from(source_width);
+    let source_height64 = u64::from(source_height);
+    let output_width64 = u64::from(output_width);
+    let output_height64 = u64::from(output_height);
+    let total_area_weight = u128::from(source_width64) * u128::from(source_height64);
+
+    for output_y in 0..output_height {
+        let y0 = u64::from(output_y) * source_height64;
+        let y1 = u64::from(output_y + 1) * source_height64;
+        let source_y_start = y0 / output_height64;
+        let source_y_end = (y1 - 1) / output_height64;
+        for output_x in 0..output_width {
+            let x0 = u64::from(output_x) * source_width64;
+            let x1 = u64::from(output_x + 1) * source_width64;
+            let source_x_start = x0 / output_width64;
+            let source_x_end = (x1 - 1) / output_width64;
+
+            let mut coverage_sum = 0u128;
+            let mut alpha_sum = 0u128;
+            let mut color_sums = [0u128; 3];
+            for source_y in source_y_start..=source_y_end {
+                let y_weight = u64::min(y1, (source_y + 1) * output_height64)
+                    - u64::max(y0, source_y * output_height64);
+                for source_x in source_x_start..=source_x_end {
+                    let x_weight = u64::min(x1, (source_x + 1) * output_width64)
+                        - u64::max(x0, source_x * output_width64);
+                    let weight = u128::from(x_weight) * u128::from(y_weight);
+                    let pixel_index = (source_y as usize * source_width as usize
+                        + source_x as usize)
+                        * BYTES_PER_PIXEL;
+                    let pixel = &source[pixel_index..pixel_index + BYTES_PER_PIXEL];
+                    let alpha_weight = weight * u128::from(pixel[3]);
+                    coverage_sum += weight;
+                    alpha_sum += alpha_weight;
+                    for channel in 0..3 {
+                        color_sums[channel] += alpha_weight * u128::from(pixel[channel]);
+                    }
+                }
+            }
+            debug_assert_eq!(coverage_sum, total_area_weight);
+
+            let output_index =
+                (output_y as usize * output_width as usize + output_x as usize) * BYTES_PER_PIXEL;
+            let alpha = rounded_ratio_u8(alpha_sum, total_area_weight);
+            output[output_index + 3] = alpha;
+            if alpha != 0 {
+                for channel in 0..3 {
+                    output[output_index + channel] =
+                        rounded_ratio_u8(color_sums[channel], alpha_sum);
+                }
+            }
+        }
+    }
+
+    Ok(PreviewImage {
+        width: output_width,
+        height: output_height,
+        pixels: output,
+    })
 }
 
 /// Compute a centered aspect-preserving fit inside a non-empty target.
