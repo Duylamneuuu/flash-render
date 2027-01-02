@@ -12,8 +12,7 @@ use crate::scene::Scene;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::fs::OpenOptions;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -575,61 +574,33 @@ fn publish_verified_mp4(staged: &Path, output: &Path) -> Result<(), String> {
         }
         Err(_) => {
             // FAT32 and some network filesystems do not support hard links.
-            // Copy publication is slower but still refuses existing outputs
-            // atomically with create_new, and failed copies are removed.
-        }
-    }
-
-    let mut created_destination = false;
-    let copy_result = (|| -> Result<(), String> {
-        let mut input = fs::File::open(staged).map_err(|error| {
-            format!(
-                "failed to open verified staged MP4 {}: {error}",
-                staged.display()
-            )
-        })?;
-        let input_len = input.metadata().map_err(|error| {
-            format!(
-                "failed to inspect verified staged MP4 {}: {error}",
-                staged.display()
-            )
-        })?;
-        let mut destination = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output)
-            .map_err(|error| {
-                if error.kind() == ErrorKind::AlreadyExists {
-                    format!(
+            // Rename keeps only one copy on disk and cannot leave a partially
+            // copied final MP4. There is no portable atomic no-replace rename
+            // in std, so recheck and treat a same-instant competing export as
+            // outside the ordered single-writer contract.
+            match fs::symlink_metadata(output) {
+                Ok(_) => {
+                    return Err(format!(
                         "parallel MP4 output {} already exists; refusing to overwrite",
                         output.display()
-                    )
-                } else {
-                    format!(
-                        "failed to create parallel MP4 output {}: {error}",
-                        output.display()
-                    )
+                    ));
                 }
-            })?;
-        created_destination = true;
-        let copied = io::copy(&mut input, &mut destination).map_err(|error| {
-            format!(
-                "failed to copy verified MP4 into {}: {error}",
-                output.display()
-            )
-        })?;
-        if copied != input_len.len() {
-            return Err(format!(
-                "copied {copied} MP4 bytes, expected {}",
-                input_len.len()
-            ));
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "parallel MP4 output metadata failed for {}: {error}",
+                        output.display()
+                    ));
+                }
+            }
+            fs::rename(staged, output).map_err(|error| {
+                format!(
+                    "failed to publish parallel MP4 output {} without hard links: {error}",
+                    output.display()
+                )
+            })
         }
-        Ok(())
-    })();
-    if copy_result.is_err() && created_destination {
-        let _ = fs::remove_file(output);
     }
-    copy_result
 }
 
 static STAGED_MP4_COUNTER: AtomicU64 = AtomicU64::new(0);
