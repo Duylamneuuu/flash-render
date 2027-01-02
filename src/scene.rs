@@ -7,7 +7,11 @@
 
 use crate::canvas::{MAX_AXIS, MAX_PIXELS};
 use crate::color::parse_hex;
+use crate::geometry::AffineTransform;
 use std::collections::{BTreeMap, HashSet};
+
+/// Maximum number of nested group levels, counting a root-level group as one.
+pub const MAX_GROUP_DEPTH: usize = 8;
 
 /// Keyframes for one numeric property as `(frame, value)` pairs.
 pub type Keyframes = Vec<(u32, f64)>;
@@ -28,6 +32,10 @@ pub struct Scene {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NodeKind {
     Rect,
+    Circle,
+    Image,
+    Text,
+    Group,
 }
 
 /// A v1 rectangle node.
@@ -42,10 +50,97 @@ pub struct RectNode {
     pub keys: BTreeMap<String, Keyframes>,
 }
 
+/// A v1 circle node. `x` and `y` are the center in local coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircleNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub fill: String,
+    pub keys: BTreeMap<String, Keyframes>,
+}
+
+/// A v1 image node. `source` is a portable project-relative asset path and
+/// `(width, height)` is the destination box in local coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub source: String,
+    pub keys: BTreeMap<String, Keyframes>,
+}
+
+/// Horizontal text alignment inside an optional wrapping width.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// A v1 diagnostic-text node. `x` and `y` are the top-left pen position.
+/// `size` is a positive scale where `1.0` is the deterministic bitmap font's
+/// natural size. `width` is an optional wrapping box in local coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub fill: String,
+    pub size: f64,
+    pub width: Option<f64>,
+    pub align: TextAlign,
+    pub keys: BTreeMap<String, Keyframes>,
+}
+
+/// Blend mode used when compositing a group into its parent.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GroupBlendMode {
+    SourceOver,
+    Multiply,
+}
+
+/// A half-open group-local repeat frame range.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SceneRepeat {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A v1 group node. Children are in painter order inside a local coordinate
+/// system. The optional affine transform applies to child coordinates first;
+/// the group's `x`/`y` translation is then applied. `width` and `height` are
+/// the local end-exclusive clip box. `offset` and `repeat` describe the
+/// group-local timeline; rendering and evaluation belong to later lanes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub opacity: f64,
+    pub blend: GroupBlendMode,
+    pub offset: i64,
+    pub repeat: Option<SceneRepeat>,
+    pub transform: Option<AffineTransform>,
+    pub children: Vec<Node>,
+    pub keys: BTreeMap<String, Keyframes>,
+}
+
 /// One scene node in painter order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Rect(RectNode),
+    Circle(CircleNode),
+    Image(ImageNode),
+    Text(TextNode),
+    Group(GroupNode),
 }
 
 impl Node {
@@ -53,6 +148,10 @@ impl Node {
     pub fn id(&self) -> &str {
         match self {
             Node::Rect(node) => &node.id,
+            Node::Circle(node) => &node.id,
+            Node::Image(node) => &node.id,
+            Node::Text(node) => &node.id,
+            Node::Group(node) => &node.id,
         }
     }
 
@@ -60,6 +159,10 @@ impl Node {
     pub fn kind(&self) -> NodeKind {
         match self {
             Node::Rect(_) => NodeKind::Rect,
+            Node::Circle(_) => NodeKind::Circle,
+            Node::Image(_) => NodeKind::Image,
+            Node::Text(_) => NodeKind::Text,
+            Node::Group(_) => NodeKind::Group,
         }
     }
 
@@ -67,6 +170,39 @@ impl Node {
     pub fn as_rect(&self) -> Option<&RectNode> {
         match self {
             Node::Rect(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Circle payload when this node is a circle.
+    pub fn as_circle(&self) -> Option<&CircleNode> {
+        match self {
+            Node::Circle(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Image payload when this node is an image.
+    pub fn as_image(&self) -> Option<&ImageNode> {
+        match self {
+            Node::Image(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Text payload when this node is text.
+    pub fn as_text(&self) -> Option<&TextNode> {
+        match self {
+            Node::Text(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Group payload when this node is a group.
+    pub fn as_group(&self) -> Option<&GroupNode> {
+        match self {
+            Node::Group(node) => Some(node),
+            _ => None,
         }
     }
 }
@@ -75,7 +211,11 @@ impl Node {
 enum JsonValue {
     Null,
     Bool,
-    Number(f64, Option<u64>),
+    Number {
+        value: f64,
+        unsigned: Option<u64>,
+        signed: Option<i64>,
+    },
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -105,14 +245,14 @@ impl JsonValue {
 
     fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonValue::Number(_, unsigned) => *unsigned,
+            JsonValue::Number { unsigned, .. } => *unsigned,
             _ => None,
         }
     }
 
     fn as_f64(&self) -> Option<f64> {
         match self {
-            JsonValue::Number(value, _) => Some(*value),
+            JsonValue::Number { value, .. } => Some(*value),
             _ => None,
         }
     }
@@ -377,7 +517,16 @@ impl JsonParser {
         } else {
             raw.parse::<u64>().ok()
         };
-        Ok(JsonValue::Number(value, unsigned))
+        let signed = if fractional_or_exponent || !raw.starts_with('-') {
+            None
+        } else {
+            raw.parse::<i64>().ok()
+        };
+        Ok(JsonValue::Number {
+            value,
+            unsigned,
+            signed,
+        })
     }
 }
 
@@ -481,12 +630,13 @@ fn parse_keyframes(
     value: &JsonValue,
     frames: u32,
     node_path: &str,
+    allowed_properties: &[&str],
 ) -> Result<BTreeMap<String, Keyframes>, String> {
     let keys_path = join_path(node_path, "keys");
     let keys = object_at(value, &keys_path)?;
     let mut decoded = BTreeMap::new();
     for (property, track_value) in keys {
-        if !matches!(property.as_str(), "x" | "y" | "width" | "height") {
+        if !allowed_properties.contains(&property.as_str()) {
             return Err(format!(
                 "{keys_path}.{property}: unsupported animated property"
             ));
@@ -519,8 +669,16 @@ fn parse_keyframes(
             if !value.is_finite() {
                 return Err(format!("{path}[1]: keyframe value must be finite"));
             }
-            if matches!(property.as_str(), "width" | "height") && value < 0.0 {
+            if matches!(property.as_str(), "width" | "height" | "radius") && value < 0.0 {
                 return Err(format!("{path}[1]: keyframe value must be non-negative"));
+            }
+            if property == "size" && value <= 0.0 {
+                return Err(format!("{path}[1]: keyframe value must be positive"));
+            }
+            if property == "opacity" && !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "{path}[1]: opacity keyframe value must be in 0..=1"
+                ));
             }
             if frame >= frames {
                 return Err(format!("{path}: frame {frame} is outside 0..{frames}"));
@@ -538,16 +696,456 @@ fn parse_keyframes(
     Ok(decoded)
 }
 
+fn optional_f64_at(
+    object: &BTreeMap<String, JsonValue>,
+    key: &str,
+    base: &str,
+) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        Some(_) => Ok(Some(f64_at(object, key, base)?)),
+        None => Ok(None),
+    }
+}
+
+fn optional_string_at(
+    object: &BTreeMap<String, JsonValue>,
+    key: &str,
+    base: &str,
+) -> Result<Option<String>, String> {
+    match object.get(key) {
+        Some(_) => Ok(Some(string_at(object, key, base)?)),
+        None => Ok(None),
+    }
+}
+
+fn optional_i64_at(
+    object: &BTreeMap<String, JsonValue>,
+    key: &str,
+    base: &str,
+) -> Result<Option<i64>, String> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    let path = join_path(base, key);
+    match value {
+        JsonValue::Number {
+            unsigned: Some(unsigned),
+            ..
+        } => i64::try_from(*unsigned)
+            .map(Some)
+            .map_err(|_| format!("{path}: integer {unsigned} exceeds i64")),
+        JsonValue::Number {
+            signed: Some(signed),
+            ..
+        } => Ok(Some(*signed)),
+        _ => Err(format!("{path}: expected an integer")),
+    }
+}
+
+fn non_negative(value: f64, path: &str, label: &str) -> Result<f64, String> {
+    if value < 0.0 {
+        Err(format!("{path}: {label} must be non-negative"))
+    } else {
+        Ok(value)
+    }
+}
+
+fn positive(value: f64, path: &str, label: &str) -> Result<f64, String> {
+    if value <= 0.0 {
+        Err(format!("{path}: {label} must be positive"))
+    } else {
+        Ok(value)
+    }
+}
+
+fn parse_node_id(
+    object: &BTreeMap<String, JsonValue>,
+    path: &str,
+    seen: &mut HashSet<String>,
+) -> Result<String, String> {
+    let id = string_at(object, "id", path)?;
+    if id.is_empty() {
+        return Err(format!("{path}.id: node id must not be empty"));
+    }
+    if !seen.insert(id.clone()) {
+        return Err(format!("{path}.id: duplicate node id {id:?}"));
+    }
+    Ok(id)
+}
+
+fn optional_keys(
+    object: &BTreeMap<String, JsonValue>,
+    frames: u32,
+    path: &str,
+    allowed_properties: &[&str],
+) -> Result<BTreeMap<String, Keyframes>, String> {
+    match object.get("keys") {
+        Some(value) => parse_keyframes(value, frames, path, allowed_properties),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn validate_asset_path(source: &str, path: &str) -> Result<(), String> {
+    if source.is_empty() {
+        return Err(format!("{path}: asset path must not be empty"));
+    }
+    if source.starts_with('/') || source.starts_with('\\') {
+        return Err(format!("{path}: asset path must be relative"));
+    }
+    if source.contains('\\') {
+        return Err(format!(
+            "{path}: asset path must use portable '/' separators"
+        ));
+    }
+    if source.contains(':') {
+        return Err(format!(
+            "{path}: remote URLs and drive-qualified paths are unsupported"
+        ));
+    }
+    if source.chars().any(char::is_control) {
+        return Err(format!(
+            "{path}: asset path must not contain control characters"
+        ));
+    }
+    for component in source.split('/') {
+        if component.is_empty() {
+            return Err(format!(
+                "{path}: asset path must not contain empty components"
+            ));
+        }
+        if component == "." {
+            return Err(format!(
+                "{path}: asset path must not contain '.' components"
+            ));
+        }
+        if component == ".." {
+            return Err(format!(
+                "{path}: asset path must not escape the project root"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_text_align(value: Option<String>, path: &str) -> Result<TextAlign, String> {
+    match value.as_deref() {
+        None | Some("left") => Ok(TextAlign::Left),
+        Some("center") => Ok(TextAlign::Center),
+        Some("right") => Ok(TextAlign::Right),
+        Some(other) => Err(format!(
+            "{path}: unsupported text alignment {other:?}; expected left, center or right"
+        )),
+    }
+}
+
+fn parse_group_blend(value: Option<String>, path: &str) -> Result<GroupBlendMode, String> {
+    match value.as_deref() {
+        None | Some("source-over") => Ok(GroupBlendMode::SourceOver),
+        Some("multiply") => Ok(GroupBlendMode::Multiply),
+        Some(other) => Err(format!(
+            "{path}: unsupported group blend mode {other:?}; expected source-over or multiply"
+        )),
+    }
+}
+
+fn parse_repeat(value: &JsonValue, frames: u32, path: &str) -> Result<SceneRepeat, String> {
+    let object = object_at(value, path)?;
+    reject_unknown_fields(object, &["start", "end"], path)?;
+    let start = u32_at(object, "start", path)?;
+    let end = u32_at(object, "end", path)?;
+    if end <= start {
+        return Err(format!(
+            "{path}.end: repeat end {end} must be greater than start {start}"
+        ));
+    }
+    if end > frames {
+        return Err(format!(
+            "{path}.end: repeat end {end} is outside the {frames}-frame scene timeline"
+        ));
+    }
+    Ok(SceneRepeat { start, end })
+}
+
+fn parse_transform(value: &JsonValue, path: &str) -> Result<AffineTransform, String> {
+    let object = object_at(value, path)?;
+    reject_unknown_fields(object, &["a", "b", "c", "d", "e", "f"], path)?;
+    let a = f64_at(object, "a", path)?;
+    let b = f64_at(object, "b", path)?;
+    let c = f64_at(object, "c", path)?;
+    let d = f64_at(object, "d", path)?;
+    let e = f64_at(object, "e", path)?;
+    let f = f64_at(object, "f", path)?;
+    AffineTransform::new(a, b, c, d, e, f)
+        .map_err(|err| format!("{path}: invalid affine transform: {err}"))
+}
+
+fn parse_node(
+    node_value: &JsonValue,
+    path: &str,
+    frames: u32,
+    seen: &mut HashSet<String>,
+    group_depth: usize,
+) -> Result<Node, String> {
+    let node_object = object_at(node_value, path)?;
+    let kind = string_at(node_object, "kind", path)?;
+    match kind.as_str() {
+        "rect" => {
+            reject_unknown_fields(
+                node_object,
+                &["id", "kind", "x", "y", "width", "height", "fill", "keys"],
+                path,
+            )?;
+            let id = parse_node_id(node_object, path, seen)?;
+            let x = f64_at(node_object, "x", path)?;
+            let y = f64_at(node_object, "y", path)?;
+            let width = non_negative(
+                f64_at(node_object, "width", path)?,
+                &format!("{path}.width"),
+                "width",
+            )?;
+            let height = non_negative(
+                f64_at(node_object, "height", path)?,
+                &format!("{path}.height"),
+                "height",
+            )?;
+            let fill = string_at(node_object, "fill", path)?;
+            validate_color(&fill, &format!("{path}.fill"))?;
+            let keys = optional_keys(node_object, frames, path, &["x", "y", "width", "height"])?;
+            Ok(Node::Rect(RectNode {
+                id,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                keys,
+            }))
+        }
+        "circle" => {
+            reject_unknown_fields(
+                node_object,
+                &["id", "kind", "x", "y", "radius", "fill", "keys"],
+                path,
+            )?;
+            let id = parse_node_id(node_object, path, seen)?;
+            let x = f64_at(node_object, "x", path)?;
+            let y = f64_at(node_object, "y", path)?;
+            let radius = non_negative(
+                f64_at(node_object, "radius", path)?,
+                &format!("{path}.radius"),
+                "radius",
+            )?;
+            let fill = string_at(node_object, "fill", path)?;
+            validate_color(&fill, &format!("{path}.fill"))?;
+            let keys = optional_keys(node_object, frames, path, &["x", "y", "radius"])?;
+            Ok(Node::Circle(CircleNode {
+                id,
+                x,
+                y,
+                radius,
+                fill,
+                keys,
+            }))
+        }
+        "image" => {
+            reject_unknown_fields(
+                node_object,
+                &["id", "kind", "x", "y", "width", "height", "source", "keys"],
+                path,
+            )?;
+            let id = parse_node_id(node_object, path, seen)?;
+            let x = f64_at(node_object, "x", path)?;
+            let y = f64_at(node_object, "y", path)?;
+            let width = non_negative(
+                f64_at(node_object, "width", path)?,
+                &format!("{path}.width"),
+                "width",
+            )?;
+            let height = non_negative(
+                f64_at(node_object, "height", path)?,
+                &format!("{path}.height"),
+                "height",
+            )?;
+            let source = string_at(node_object, "source", path)?;
+            validate_asset_path(&source, &format!("{path}.source"))?;
+            let keys = optional_keys(node_object, frames, path, &["x", "y", "width", "height"])?;
+            Ok(Node::Image(ImageNode {
+                id,
+                x,
+                y,
+                width,
+                height,
+                source,
+                keys,
+            }))
+        }
+        "text" => {
+            reject_unknown_fields(
+                node_object,
+                &[
+                    "id", "kind", "x", "y", "text", "fill", "size", "width", "align", "keys",
+                ],
+                path,
+            )?;
+            let id = parse_node_id(node_object, path, seen)?;
+            let x = f64_at(node_object, "x", path)?;
+            let y = f64_at(node_object, "y", path)?;
+            let text = string_at(node_object, "text", path)?;
+            let fill = string_at(node_object, "fill", path)?;
+            validate_color(&fill, &format!("{path}.fill"))?;
+            let size = positive(
+                optional_f64_at(node_object, "size", path)?.unwrap_or(1.0),
+                &format!("{path}.size"),
+                "size",
+            )?;
+            let width = match optional_f64_at(node_object, "width", path)? {
+                Some(width) => Some(non_negative(width, &format!("{path}.width"), "width")?),
+                None => None,
+            };
+            let align = parse_text_align(
+                optional_string_at(node_object, "align", path)?,
+                &format!("{path}.align"),
+            )?;
+            let keys = optional_keys(node_object, frames, path, &["x", "y", "width", "size"])?;
+            Ok(Node::Text(TextNode {
+                id,
+                x,
+                y,
+                text,
+                fill,
+                size,
+                width,
+                align,
+                keys,
+            }))
+        }
+        "group" => {
+            if group_depth >= MAX_GROUP_DEPTH {
+                return Err(format!(
+                    "{path}.kind: group nesting exceeds maximum depth {MAX_GROUP_DEPTH}"
+                ));
+            }
+            reject_unknown_fields(
+                node_object,
+                &[
+                    "id",
+                    "kind",
+                    "x",
+                    "y",
+                    "width",
+                    "height",
+                    "opacity",
+                    "blend",
+                    "offset",
+                    "repeat",
+                    "transform",
+                    "children",
+                    "keys",
+                ],
+                path,
+            )?;
+            let id = parse_node_id(node_object, path, seen)?;
+            let x = f64_at(node_object, "x", path)?;
+            let y = f64_at(node_object, "y", path)?;
+            let width = non_negative(
+                f64_at(node_object, "width", path)?,
+                &format!("{path}.width"),
+                "width",
+            )?;
+            let height = non_negative(
+                f64_at(node_object, "height", path)?,
+                &format!("{path}.height"),
+                "height",
+            )?;
+            let opacity = optional_f64_at(node_object, "opacity", path)?.unwrap_or(1.0);
+            if !(0.0..=1.0).contains(&opacity) {
+                return Err(format!("{path}.opacity: opacity must be in 0..=1"));
+            }
+            let blend = parse_group_blend(
+                optional_string_at(node_object, "blend", path)?,
+                &format!("{path}.blend"),
+            )?;
+            let offset = optional_i64_at(node_object, "offset", path)?.unwrap_or(0);
+            let repeat = match node_object.get("repeat") {
+                Some(value) => Some(parse_repeat(value, frames, &format!("{path}.repeat"))?),
+                None => None,
+            };
+            let transform = match node_object.get("transform") {
+                Some(value) => Some(parse_transform(value, &format!("{path}.transform"))?),
+                None => None,
+            };
+            let children_value = required(node_object, "children", path)?;
+            let children_path = format!("{path}.children");
+            let child_values = children_value
+                .as_array()
+                .ok_or_else(|| format!("{children_path}: expected an array"))?;
+            let mut children = Vec::with_capacity(child_values.len());
+            for (index, child) in child_values.iter().enumerate() {
+                children.push(parse_node(
+                    child,
+                    &format!("{children_path}[{index}]"),
+                    frames,
+                    seen,
+                    group_depth + 1,
+                )?);
+            }
+            let keys = optional_keys(
+                node_object,
+                frames,
+                path,
+                &["x", "y", "width", "height", "opacity"],
+            )?;
+            Ok(Node::Group(GroupNode {
+                id,
+                x,
+                y,
+                width,
+                height,
+                opacity,
+                blend,
+                offset,
+                repeat,
+                transform,
+                children,
+                keys,
+            }))
+        }
+        _ => Err(format!(
+            "{path}.kind: unknown node kind {kind:?}; expected rect, circle, image, text or group"
+        )),
+    }
+}
+
+fn parse_nodes(nodes_value: &JsonValue, frames: u32) -> Result<Vec<Node>, String> {
+    let node_values = nodes_value
+        .as_array()
+        .ok_or_else(|| "nodes: expected an array".to_string())?;
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::with_capacity(node_values.len());
+    for (index, node_value) in node_values.iter().enumerate() {
+        nodes.push(parse_node(
+            node_value,
+            &format!("nodes[{index}]"),
+            frames,
+            &mut seen,
+            0,
+        )?);
+    }
+    Ok(nodes)
+}
+
 /// Parse and validate a v1 scene JSON document.
 ///
 /// Validation rejects positional arrays, unknown fields, unsupported versions,
 /// zero or oversized scene dimensions, zero frame counts, fps outside
 /// `1..=240`, malformed hex colors, unknown node kinds with their field path,
-/// duplicate IDs, negative rectangle dimensions or width/height keyframes,
-/// non-finite numeric values, unsupported animated properties, empty or
-/// unordered keyframe tracks, and keyframes outside the scene frame range.
-/// Colors are retained as strings after validating the `#RRGGBB` or
-/// `#RRGGBBAA` representation.
+/// duplicate IDs across nested groups, negative sizes or radii, invalid text
+/// alignment, non-relative or escaping image paths, out-of-range group opacity,
+/// malformed group repeat ranges or affine transforms, group nesting beyond
+/// [`MAX_GROUP_DEPTH`], non-finite numeric values, unsupported animated
+/// properties, empty or unordered keyframe tracks, and keyframes outside the
+/// scene frame range. Colors are retained as strings after validating the
+/// `#RRGGBB` or `#RRGGBBAA` representation.
 pub fn parse(input: &str) -> Result<Scene, String> {
     let value = parse_json(input).map_err(|err| format!("scene json: {err}"))?;
     let root = object_at(&value, "")?;
@@ -607,61 +1205,7 @@ pub fn parse(input: &str) -> Result<Scene, String> {
         return Err("frames: scene frame count must be greater than zero".to_string());
     }
 
-    let nodes_value = required(root, "nodes", "")?;
-    let node_values = nodes_value
-        .as_array()
-        .ok_or_else(|| "nodes: expected an array".to_string())?;
-    let mut seen = HashSet::new();
-    let mut nodes = Vec::with_capacity(node_values.len());
-    for (index, node_value) in node_values.iter().enumerate() {
-        let path = format!("nodes[{index}]");
-        let node_object = object_at(node_value, &path)?;
-        let kind = string_at(node_object, "kind", &path)?;
-        if kind != "rect" {
-            return Err(format!(
-                "{path}.kind: unknown node kind {kind:?}; expected \"rect\""
-            ));
-        }
-        reject_unknown_fields(
-            node_object,
-            &["id", "kind", "x", "y", "width", "height", "fill", "keys"],
-            &path,
-        )?;
-
-        let id = string_at(node_object, "id", &path)?;
-        if id.is_empty() {
-            return Err(format!("{path}.id: node id must not be empty"));
-        }
-        if !seen.insert(id.clone()) {
-            return Err(format!("{path}.id: duplicate node id {id:?}"));
-        }
-        let x = f64_at(node_object, "x", &path)?;
-        let y = f64_at(node_object, "y", &path)?;
-        let width = f64_at(node_object, "width", &path)?;
-        let height = f64_at(node_object, "height", &path)?;
-        if width < 0.0 {
-            return Err(format!("{path}.width: width must be non-negative"));
-        }
-        if height < 0.0 {
-            return Err(format!("{path}.height: height must be non-negative"));
-        }
-        let fill = string_at(node_object, "fill", &path)?;
-        validate_color(&fill, &format!("{path}.fill"))?;
-        let keys = match node_object.get("keys") {
-            Some(value) => parse_keyframes(value, frames, &path)?,
-            None => BTreeMap::new(),
-        };
-        nodes.push(Node::Rect(RectNode {
-            id,
-            x,
-            y,
-            width,
-            height,
-            fill,
-            keys,
-        }));
-    }
-
+    let nodes = parse_nodes(required(root, "nodes", "")?, frames)?;
     Ok(Scene {
         width,
         height,
