@@ -117,13 +117,22 @@ def submitted(run):
             and run["conclusion"] == "success")
 
 
+def review_wakeup(run):
+    # Notification only. Never take approval or credentials from the PR workflow.
+    return (run["event"] == "pull_request_review"
+            and run["path"] == ".github/workflows/flash-review.yml"
+            and run["head_repository"]["id"] == 1518313507
+            and run["conclusion"] == "success")
+
+
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     run = event.get("workflow_run")
     base = os.environ["GITHUB_SHA"]
     signal = run and submitted(run)
+    wake = run and review_wakeup(run)
     if run:
-        if not signal and (run["workflow_id"] != 474564731 or run["conclusion"] != "success"
+        if not signal and not wake and (run["workflow_id"] != 474564731 or run["conclusion"] != "success"
                 or run["event"] != "pull_request" or run["head_repository"]["id"] != 1518313507):
             return
         head, branch = run["head_sha"], run["head_branch"]
@@ -138,6 +147,10 @@ def main():
     prs = api(f"pulls?state=open&base=main&head=Duylamneuuu:{branch}")
     if run and not signal and (len(prs) != 1 or not matches(prs[0], branch, head)):
         print("No matching FLASH Worker PR. No changes.")
+        return
+    if wake and (prs[0]["base"]["sha"] != base or
+                 any(p["number"] != prs[0]["number"] for p in run["pull_requests"])):
+        print("Review notification no longer matches this PR.")
         return
     title = scope(key, base, head)
     if not prs:
@@ -174,6 +187,9 @@ def main():
                and r["head_repository"]["id"] == 1518313507
                and r["head_sha"] == head and r["created_at"] >= prs[0]["created_at"]
                and (not r["pull_requests"] or any(p["number"] == n for p in r["pull_requests"]))), None)
+    if wake and (not ci or ci["conclusion"] != "success"):
+        print("Waiting for successful FLASH CI. Its completion will recheck.")
+        return
     require(ci and ci["conclusion"] == "success", "Current FLASH CI required")
     jobs = api(f"actions/runs/{ci['id']}/jobs")
     require(any(j["name"] == "verify" and j["conclusion"] == "success" and j["head_sha"] == head
