@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "width": 160,
+  "height": 90,
+  "fps": 24,
+  "frames": 48,
+  "background": "#0E1420",
+  "nodes": [
+    {
+      "id": "mesh",
+      "kind": "mesh",
+      "x": 0,
+      "y": 0
+    }
+  ]
+}

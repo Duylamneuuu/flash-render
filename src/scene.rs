@@ -13,6 +13,14 @@ use std::collections::{BTreeMap, HashSet};
 /// Maximum number of nested group levels, counting a root-level group as one.
 pub const MAX_GROUP_DEPTH: usize = 8;
 
+/// Published JSON Schema for the structural shape of scene format v1.
+///
+/// The schema is embedded from `docs/scene/v1.schema.json` so downstream
+/// agents can inspect the exact document shipped with this crate. It is a
+/// structural compatibility contract; [`parse`] remains the authoritative
+/// validator for semantic limits listed in the schema description.
+pub const SCENE_V1_SCHEMA_JSON: &str = include_str!("../docs/scene/v1.schema.json");
+
 /// Keyframes for one numeric property as `(frame, value)` pairs.
 pub type Keyframes = Vec<(u32, f64)>;
 
@@ -1645,4 +1653,15 @@ pub fn parse(input: &str) -> Result<Scene, String> {
         background,
         nodes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_schema_is_a_json_object() {
+        let schema = parse_json(SCENE_V1_SCHEMA_JSON).expect("published schema must be valid JSON");
+        assert!(schema.as_object().is_some());
+    }
 }
