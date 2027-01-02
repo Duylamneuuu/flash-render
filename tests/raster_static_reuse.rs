@@ -156,6 +156,46 @@ fn first_time_dependent_layer_stops_conservative_static_prefix() {
     );
 }
 
+#[test]
+fn skipped_static_images_do_not_become_reuse_inputs() {
+    let input = scene_json(
+        r##"{"id":"base","kind":"rect","x":0,"y":0,"width":10,"height":6,"fill":"#804020"},
+            {"id":"offscreen","kind":"group","x":20,"y":20,"width":2,"height":2,"opacity":1,"children":[
+              {"id":"hidden-missing","kind":"image","x":0,"y":0,"width":2,"height":2,"source":"assets/missing-hidden.png"}
+            ]},
+            {"id":"zero-size-missing","kind":"image","x":1,"y":1,"width":0,"height":2,"source":"assets/missing-zero.png"},
+            {"id":"moving","kind":"rect","x":0,"y":1,"width":3,"height":2,"fill":"#00FF00","keys":{"x":[[0,0],[1,2]]}}"##,
+        2,
+    );
+    let scene = parse(&input).unwrap();
+    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    assert_eq!(reuse.reused_layer_count(), 3);
+    for index in 0..2 {
+        assert_eq!(
+            reuse.render_frame(&scene, index).unwrap().bytes(),
+            render_frame(&scene, index).unwrap().bytes()
+        );
+    }
+}
+
+#[test]
+fn dynamic_error_paths_keep_original_root_indexes() {
+    let input = scene_json(
+        r##"{"id":"base","kind":"rect","x":0,"y":0,"width":10,"height":6,"fill":"#804020"},
+            {"id":"missing-dynamic","kind":"image","x":0,"y":0,"width":2,"height":2,"source":"assets/missing.png","keys":{"x":[[0,0],[1,0]]}}"##,
+        2,
+    );
+    let scene = parse(&input).unwrap();
+    let reuse = StaticBackgroundRenderer::new(&scene).unwrap();
+    let err = reuse
+        .render_frame(&scene, 0)
+        .expect_err("missing dynamic image must fail");
+    assert!(
+        err.contains("nodes[1].source"),
+        "wrong or missing node path in error: {err}"
+    );
+}
+
 fn sprite_2x1() -> Vec<u8> {
     let mut encoded = Vec::new();
     {
@@ -239,8 +279,9 @@ fn static_image_prefix_uses_assets_once_and_matches_uncached_frames() {
 #[test]
 fn static_image_snapshot_uses_current_bytes_instead_of_stale_caller_cache() {
     let input = scene_json(
-        r##"{"id":"sprite-back","kind":"image","x":1,"y":1,"width":6,"height":2,"source":"assets/sprite.png"}"##,
-        1,
+        r##"{"id":"sprite-back","kind":"image","x":1,"y":1,"width":6,"height":2,"source":"assets/sprite.png"},
+            {"id":"sprite-front","kind":"image","x":0,"y":3,"width":4,"height":2,"source":"assets/sprite.png","keys":{"x":[[0,0],[1,1]]}}"##,
+        2,
     );
     let root = project_root();
     fs::write(root.join("assets/sprite.png"), sprite_2x1()).unwrap();
