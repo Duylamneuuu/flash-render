@@ -4,6 +4,7 @@ use flash_render::scene::parse;
 use png::{BitDepth, ColorType};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn scene_json(nodes: &str, frames: u32) -> String {
     format!(
@@ -183,14 +184,13 @@ fn encode_replacement_sprite() -> Vec<u8> {
     encoded
 }
 
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
 fn project_root() -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "flash-raster-static-reuse-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir_all(root.join("assets")).unwrap();
     root
