@@ -9,6 +9,10 @@
 //! Linear-light conversion uses the standard sRGB transfer curve. Linear
 //! values are normalized to `0.0..=1.0`; conversion back to RGBA8 rounds to
 //! the nearest code value and validates the input range explicitly.
+//!
+//! Configurable color ramps interpolate RGB channels in linear light. Alpha is
+//! coverage rather than an sRGB code value, so alpha interpolates linearly in
+//! its own straight normalized representation.
 
 fn multiply_alpha(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
@@ -130,4 +134,226 @@ pub fn linear_to_srgb_u8(linear: f64) -> Result<u8, String> {
         1.055 * linear.powf(1.0 / 2.4) - 0.055
     };
     Ok((srgb * 255.0).round() as u8)
+}
+
+/// Compute WCAG relative luminance for one sRGB RGB triple.
+///
+/// RGB channels are decoded into linear light with [`srgb_u8_to_linear`] and
+/// combined as `0.2126 R + 0.7152 G + 0.0722 B`. The result is normalized to
+/// `0.0..=1.0`.
+pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    0.2126 * srgb_u8_to_linear(rgb[0])
+        + 0.7152 * srgb_u8_to_linear(rgb[1])
+        + 0.0722 * srgb_u8_to_linear(rgb[2])
+}
+
+/// Measure the WCAG contrast ratio between two solid opaque RGBA8 colors.
+///
+/// The ratio is `(lighter + 0.05) / (darker + 0.05)`, so equal colors measure
+/// `1.0` and black against white measures `21.0`. Any transparency is an
+/// error rather than being composited speculatively: this function's contract
+/// is limited to solid foreground/background pairs, and transparent input has
+/// unknown rendered contrast without more scene-composition information.
+pub fn contrast_ratio(foreground: [u8; 4], background: [u8; 4]) -> Result<f64, String> {
+    for (name, color) in [("foreground", foreground), ("background", background)] {
+        if color[3] != 255 {
+            return Err(format!(
+                "{name} alpha {} makes rendered contrast unknown; contrast requires solid opaque colors",
+                color[3]
+            ));
+        }
+    }
+    let foreground_luminance = relative_luminance([foreground[0], foreground[1], foreground[2]]);
+    let background_luminance = relative_luminance([background[0], background[1], background[2]]);
+    let lighter = foreground_luminance.max(background_luminance);
+    let darker = foreground_luminance.min(background_luminance);
+    Ok((lighter + 0.05) / (darker + 0.05))
+}
+
+/// Sample a configurable straight RGBA8 color ramp at a normalized position.
+///
+/// Stops are `(position, color)` pairs. Positions must be finite, inside
+/// `0.0..=1.0`, strictly increasing, and there must be at least two stops.
+/// Finite sample positions outside the first/last stop are clamped so endpoint
+/// colors reproduce exactly. RGB channels interpolate in linear light using
+/// [`srgb_u8_to_linear`] and [`linear_to_srgb_u8`]; alpha interpolates linearly
+/// as straight coverage and rounds to nearest.
+pub fn sample_ramp(stops: &[(f64, [u8; 4])], position: f64) -> Result<[u8; 4], String> {
+    if stops.len() < 2 {
+        return Err(format!(
+            "ramp stops must contain at least 2 stops, got {}",
+            stops.len()
+        ));
+    }
+    for (index, (stop_position, _)) in stops.iter().enumerate() {
+        if !stop_position.is_finite() {
+            return Err(format!(
+                "ramp stop position at index {index} must be finite"
+            ));
+        }
+        if !(0.0..=1.0).contains(stop_position) {
+            return Err(format!(
+                "ramp stop position {stop_position} at index {index} is outside 0.0..=1.0"
+            ));
+        }
+        if index > 0 && *stop_position <= stops[index - 1].0 {
+            return Err(format!(
+                "ramp stop positions must strictly increase at index {index}: {} then {stop_position}",
+                stops[index - 1].0
+            ));
+        }
+    }
+    if !position.is_finite() {
+        return Err("ramp sample position must be finite".to_string());
+    }
+
+    let first = stops[0];
+    let last = stops[stops.len() - 1];
+    if position <= first.0 {
+        return Ok(first.1);
+    }
+    if position >= last.0 {
+        return Ok(last.1);
+    }
+    let index = stops
+        .windows(2)
+        .position(|window| position <= window[1].0)
+        .expect("validated ramp position is inside a stop interval");
+    let (start_position, start_color) = stops[index];
+    let (end_position, end_color) = stops[index + 1];
+    let amount = (position - start_position) / (end_position - start_position);
+
+    let mut out = [0; 4];
+    for channel in 0..3 {
+        let start = srgb_u8_to_linear(start_color[channel]);
+        let end = srgb_u8_to_linear(end_color[channel]);
+        let mixed = (start + (end - start) * amount).clamp(0.0, 1.0);
+        out[channel] = linear_to_srgb_u8(mixed)?;
+    }
+    let start_alpha = f64::from(start_color[3]);
+    let end_alpha = f64::from(end_color[3]);
+    out[3] = (start_alpha + (end_alpha - start_alpha) * amount).round() as u8;
+    Ok(out)
+}
+
+/// Maximum number of intervals in a bounded ramp lookup table.
+///
+/// A table has `resolution + 1` four-byte entries, so this bound keeps one
+/// table below 256 KiB plus ordinary vector overhead.
+pub const MAX_RAMP_TABLE_RESOLUTION: usize = 65_536;
+
+/// Bounded nearest-neighbor lookup table for repeated ramp sampling.
+///
+/// The table precomputes [`sample_ramp`] at uniformly spaced normalized
+/// positions. Sampling clamps finite positions outside `0.0..=1.0` and selects
+/// the nearest table entry; halfway positions select the upper entry. This is
+/// deterministic and fast, but it is an approximation of scalar ramp sampling
+/// between entries. Callers that need exact scalar values must use
+/// [`sample_ramp`] directly. Endpoint entries reproduce the scalar endpoint
+/// result exactly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RampTable {
+    resolution: usize,
+    entries: Vec<[u8; 4]>,
+}
+
+impl RampTable {
+    /// Build a table with `resolution` uniform intervals. Construction
+    /// validates the ramp through [`sample_ramp`] and returns allocation
+    /// failures as errors without aborting.
+    pub fn new(stops: &[(f64, [u8; 4])], resolution: usize) -> Result<Self, String> {
+        if resolution == 0 {
+            return Err("ramp table resolution must be greater than zero".to_string());
+        }
+        if resolution > MAX_RAMP_TABLE_RESOLUTION {
+            return Err(format!(
+                "ramp table resolution {resolution} exceeds maximum {MAX_RAMP_TABLE_RESOLUTION}"
+            ));
+        }
+
+        let len = resolution
+            .checked_add(1)
+            .ok_or_else(|| "ramp table entry count overflowed usize".to_string())?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(len)
+            .map_err(|err| format!("ramp table allocation failed for {len} entries: {err}"))?;
+        for index in 0..len {
+            let position = index as f64 / resolution as f64;
+            entries.push(sample_ramp(stops, position)?);
+        }
+        Ok(RampTable {
+            resolution,
+            entries,
+        })
+    }
+
+    /// Number of uniform intervals in this table.
+    pub fn resolution(&self) -> usize {
+        self.resolution
+    }
+
+    /// Precomputed entries at positions `index / resolution`.
+    pub fn entries(&self) -> &[[u8; 4]] {
+        &self.entries
+    }
+
+    /// Bytes occupied by the table entries, excluding vector overhead.
+    pub fn table_bytes(&self) -> usize {
+        self.entries.len() * 4
+    }
+
+    /// Sample the nearest precomputed entry. Non-finite positions are errors;
+    /// finite positions outside `0.0..=1.0` clamp to the corresponding end.
+    pub fn sample(&self, position: f64) -> Result<[u8; 4], String> {
+        if !position.is_finite() {
+            return Err("ramp table sample position must be finite".to_string());
+        }
+        let position = position.clamp(0.0, 1.0);
+        let index = nearest_table_index(position, self.resolution);
+        Ok(self.entries[index])
+    }
+}
+
+fn nearest_table_index(position: f64, resolution: usize) -> usize {
+    // `position` is finite and clamped to `0..=1`. Multiply its exact binary
+    // rational value by the small integer resolution in `u128`, then round to
+    // nearest with ties upward. This avoids choosing the wrong side when the
+    // floating-point product or a midpoint division rounds onto the input.
+    let bits = position.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent_bits - 1075)
+    };
+    if mantissa == 0 {
+        return 0;
+    }
+
+    let numerator = u128::from(mantissa) * resolution as u128;
+    let rounded = if exponent >= 0 {
+        numerator.checked_shl(exponent as u32).unwrap_or(u128::MAX)
+    } else {
+        round_half_up_power_of_two(numerator, (-exponent) as u32)
+    };
+    rounded.min(resolution as u128) as usize
+}
+
+fn round_half_up_power_of_two(numerator: u128, shift: u32) -> u128 {
+    if shift == 0 {
+        return numerator;
+    }
+    if shift >= 128 {
+        return 0;
+    }
+    let quotient = numerator >> shift;
+    let remainder = numerator & ((1u128 << shift) - 1);
+    let half = 1u128 << (shift - 1);
+    if remainder >= half {
+        quotient + 1
+    } else {
+        quotient
+    }
 }
