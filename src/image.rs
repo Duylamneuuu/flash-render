@@ -7,7 +7,10 @@
 
 use crate::canvas::{Frame, BYTES_PER_PIXEL, MAX_AXIS, MAX_PIXELS};
 use png::{BitDepth, ColorType, Decoder, Limits, OutputInfo, Transformations};
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A centered aspect-preserving rectangle inside a target viewport.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -256,6 +259,117 @@ fn expand_png_output(decoded: &[u8], output: &OutputInfo, frame: &mut Frame) -> 
         }
     }
     Ok(())
+}
+
+fn validate_project_asset_path(source: &str) -> Result<(), String> {
+    if source.is_empty() {
+        return Err("asset path must not be empty".to_string());
+    }
+    if source.starts_with('/') || source.starts_with('\\') {
+        return Err("asset path must be relative to the project root".to_string());
+    }
+    if source.contains('\\') {
+        return Err("asset path must use portable '/' separators".to_string());
+    }
+    if source.contains(':') {
+        return Err("asset URLs and drive-qualified paths are unsupported".to_string());
+    }
+    if source.chars().any(char::is_control) {
+        return Err("asset path must not contain control characters".to_string());
+    }
+    for component in source.split('/') {
+        if component.is_empty() {
+            return Err("asset path must not contain empty components".to_string());
+        }
+        if component == "." {
+            return Err("asset path must not contain '.' components".to_string());
+        }
+        if component == ".." {
+            return Err("asset path must not escape the project root".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Project-rooted decoded-image cache.
+///
+/// Asset sources use the same portable relative-path rules as v1 scene image
+/// nodes. Resolved files are canonicalized and must remain underneath the
+/// canonical project root, including after symlinks are resolved. Cache keys
+/// are validated portable source paths, so repeated references to one asset share
+/// one decoded frame allocation and remain stable after decoding.
+pub struct ImageAssetCache {
+    root: PathBuf,
+    decoded: HashMap<String, Arc<Frame>>,
+}
+
+impl ImageAssetCache {
+    /// Create a cache for an existing project-root directory.
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = root
+            .as_ref()
+            .canonicalize()
+            .map_err(|err| format!("project root canonicalization failed: {err}"))?;
+        if !root.is_dir() {
+            return Err("project root must be a directory".to_string());
+        }
+        Ok(ImageAssetCache {
+            root,
+            decoded: HashMap::new(),
+        })
+    }
+
+    /// Canonical project root used by this cache.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Validate and resolve a portable project-relative asset path.
+    ///
+    /// The target must already exist. Canonicalization is deliberate: a
+    /// symlink inside the project may point at another in-project asset, but
+    /// never at a file outside the root.
+    pub fn resolve_asset_path(&self, source: &str) -> Result<PathBuf, String> {
+        validate_project_asset_path(source)?;
+        let joined = self.root.join(source);
+        let resolved = joined
+            .canonicalize()
+            .map_err(|err| format!("asset path {source:?} canonicalization failed: {err}"))?;
+        if !resolved.starts_with(&self.root) {
+            return Err(format!(
+                "asset path {source:?} escapes the project root through a symlink"
+            ));
+        }
+        if !resolved.is_file() {
+            return Err(format!("asset path {source:?} is not a file"));
+        }
+        Ok(resolved)
+    }
+
+    /// Decode a PNG asset once and return the shared cached frame.
+    ///
+    /// Decode errors are not cached, so replacing a malformed asset and
+    /// retrying can succeed. Successful decodes intentionally remain stable
+    /// for the lifetime of the cache even if the file later changes.
+    pub fn decode_png_cached(&mut self, source: &str) -> Result<Arc<Frame>, String> {
+        validate_project_asset_path(source)?;
+        if let Some(frame) = self.decoded.get(source) {
+            return Ok(Arc::clone(frame));
+        }
+        let path = self.resolve_asset_path(source)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("asset path {source:?} read failed: {err}"))?;
+        let frame = decode_png_rgba(&bytes)
+            .map_err(|err| format!("asset path {source:?} decode failed: {err}"))?;
+        let frame = Arc::new(frame);
+        self.decoded.insert(source.to_string(), Arc::clone(&frame));
+        Ok(frame)
+    }
+
+    /// Number of successfully decoded assets currently cached.
+    pub fn cached_len(&self) -> usize {
+        self.decoded.len()
+    }
 }
 
 /// Decode a non-animated PNG asset into a bounded tightly packed RGBA8 frame.
