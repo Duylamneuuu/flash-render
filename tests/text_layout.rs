@@ -98,6 +98,17 @@ fn zero_or_too_narrow_widths_are_explicit_errors() {
 }
 
 #[test]
+fn trailing_spaces_consumed_at_wrap_do_not_create_spurious_blank_lines() {
+    let layout = layout_text("AB  ", Some(16), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&layout), vec!["AB"]);
+    assert_eq!(layout.height, GLYPH_HEIGHT);
+
+    let with_newline = layout_text("AB  \nCD", Some(16), TextAlignment::Left).unwrap();
+    assert_eq!(texts(&with_newline), vec!["AB", "CD"]);
+    assert_eq!(with_newline.height, GLYPH_HEIGHT + LINE_ADVANCE);
+}
+
+#[test]
 fn unsupported_scalars_wrap_with_replacement_advances() {
     let layout = layout_text("é🙂", Some(6), TextAlignment::Left).unwrap();
     assert_eq!(texts(&layout), vec!["é", "🙂"]);

@@ -447,7 +447,9 @@ fn wrap_hard_line(line: &str, width: u32) -> Result<Vec<String>, String> {
         seen_non_space = false;
     }
 
-    lines.push(chars[start..].iter().collect());
+    if start < chars.len() {
+        lines.push(chars[start..].iter().collect());
+    }
     Ok(lines)
 }
 
