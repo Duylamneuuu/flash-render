@@ -69,7 +69,7 @@ fn non_square_count_places_partial_last_row_without_dropping_cells() {
 fn invalid_inputs_and_overflow_are_rejected_before_allocation() {
     assert!(contact_sheet(&[], 1).unwrap_err().contains("at least one"));
     let frame = solid(1, 1, [1, 2, 3, 4]);
-    assert!(contact_sheet(&[frame.clone()], 0)
+    assert!(contact_sheet(std::slice::from_ref(&frame), 0)
         .unwrap_err()
         .contains("columns"));
 

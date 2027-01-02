@@ -1100,13 +1100,13 @@ pub fn contact_sheet(frames: &[Frame], columns: u32) -> Result<Frame, String> {
     if columns == 0 {
         return Err("contact sheet columns must be positive".to_string());
     }
-    let cell_width = frames[0].width() as u32;
-    let cell_height = frames[0].height() as u32;
+    let cell_width = frames[0].width();
+    let cell_height = frames[0].height();
     if cell_width == 0 || cell_height == 0 {
         return Err("contact sheet cells must have nonzero dimensions".to_string());
     }
     for (index, frame) in frames.iter().enumerate().skip(1) {
-        if frame.width() as u32 != cell_width || frame.height() as u32 != cell_height {
+        if frame.width() != cell_width || frame.height() != cell_height {
             return Err(format!(
                 "contact sheet frame {index} dimensions differ from the first frame"
             ));
@@ -1114,7 +1114,7 @@ pub fn contact_sheet(frames: &[Frame], columns: u32) -> Result<Frame, String> {
     }
 
     let columns64 = u64::from(columns);
-    let rows = (frames.len() as u64 + columns64 - 1) / columns64;
+    let rows = (frames.len() as u64).div_ceil(columns64);
     let width = columns64 * u64::from(cell_width);
     let height = rows * u64::from(cell_height);
     if width > u64::from(u32::MAX) || height > u64::from(u32::MAX) {
