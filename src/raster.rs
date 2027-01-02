@@ -9,7 +9,7 @@ use crate::blend;
 use crate::canvas::{Frame, MAX_AXIS, MAX_PIXELS};
 use crate::color;
 use crate::geometry::{AffineTransform, FloatRect, Rect};
-use crate::image::ImageAssetCache;
+use crate::image::{aspect_fit, ImageAssetCache};
 use crate::motion::{self, GroupTimeTransform, RepeatRange};
 use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
 use crate::text::{
@@ -922,9 +922,17 @@ fn render_nodes(
                     frame_index,
                     &format!("{base_path}.height"),
                 )?;
+                if width == 0 || height == 0 {
+                    continue;
+                }
                 let source = assets.decode(&image_node.source, &format!("{base_path}.source"))?;
-                let shape = FloatRect::new(x, y, f64::from(width), f64::from(height))
-                    .map_err(|err| format!("{base_path}: {err}"))?;
+                let fit = aspect_fit(source.width(), source.height(), width, height)
+                    .map_err(|err| format!("{base_path}.width: {err}"))?;
+                let fit_x = x + f64::from(fit.x);
+                let fit_y = y + f64::from(fit.y);
+                let shape =
+                    FloatRect::new(fit_x, fit_y, f64::from(fit.width), f64::from(fit.height))
+                        .map_err(|err| format!("{base_path}: {err}"))?;
                 render_leaf(
                     frame,
                     target_origin_x,
@@ -933,7 +941,9 @@ fn render_nodes(
                     shape,
                     &base_path,
                     move |local_x, local_y| {
-                        scaled_frame_pixel(&source, x, y, width, height, local_x, local_y)
+                        scaled_frame_pixel(
+                            &source, fit_x, fit_y, fit.width, fit.height, local_x, local_y,
+                        )
                     },
                 )?;
             }

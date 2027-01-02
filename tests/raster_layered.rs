@@ -77,7 +77,7 @@ fn sprites_scale_and_compose_inside_nested_painter_order() {
         r##"{"id":"back","kind":"rect","x":0,"y":0,"width":10,"height":6,"fill":"#000000"},
             {"id":"panel","kind":"group","x":1,"y":0,"width":6,"height":4,"children":[
               {"id":"sprite","kind":"image","x":0,"y":1,"width":4,"height":1,"source":"assets/sprite.png"},
-              {"id":"cover","kind":"rect","x":1,"y":1,"width":1,"height":1,"fill":"#00FF00"}
+              {"id":"cover","kind":"rect","x":0,"y":1,"width":1,"height":1,"fill":"#00FF00"}
             ]}"##,
         1,
     );
@@ -87,9 +87,10 @@ fn sprites_scale_and_compose_inside_nested_painter_order() {
     let scene = parse(&input).unwrap();
     let frame = render_frame_with_assets(&scene, 0, &mut cache).unwrap();
 
-    assert_eq!(pixel(&frame, 1, 1), [128, 0, 0, 255]);
-    assert_eq!(pixel(&frame, 2, 1), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 1), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 2, 1), [128, 0, 0, 255]);
     assert_eq!(pixel(&frame, 3, 1), [0, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 4, 1), [0, 0, 0, 255]);
     assert_eq!(cache.cached_len(), 1);
     let _ = fs::remove_dir_all(root);
 }
