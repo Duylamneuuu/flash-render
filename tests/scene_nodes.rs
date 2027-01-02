@@ -157,6 +157,7 @@ fn image_sources_are_project_relative_and_non_escaping() {
         "C:/asset.png",
         "assets//asset.png",
         "./asset.png",
+        "bad\\u0000name.png",
     ] {
         let input = scene_with_nodes(&format!(
             r##"[{{"id":"image","kind":"image","x":0,"y":0,"width":1,"height":1,"source":"{source}"}}]"##

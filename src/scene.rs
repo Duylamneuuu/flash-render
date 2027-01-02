@@ -794,6 +794,11 @@ fn validate_asset_path(source: &str, path: &str) -> Result<(), String> {
             "{path}: remote URLs and drive-qualified paths are unsupported"
         ));
     }
+    if source.chars().any(char::is_control) {
+        return Err(format!(
+            "{path}: asset path must not contain control characters"
+        ));
+    }
     for component in source.split('/') {
         if component.is_empty() {
             return Err(format!(
