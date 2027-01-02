@@ -8,9 +8,14 @@
 use crate::blend;
 use crate::canvas::{Frame, MAX_AXIS, MAX_PIXELS};
 use crate::color;
-use crate::geometry::Rect;
-use crate::motion;
-use crate::scene::Scene;
+use crate::geometry::{AffineTransform, FloatRect, Rect};
+use crate::image::ImageAssetCache;
+use crate::motion::{self, GroupTimeTransform, RepeatRange};
+use crate::scene::{GroupBlendMode, Node, Scene, TextAlign};
+use crate::text::{
+    glyph_bitmap, glyph_metrics, layout_text, TextAlignment, GLYPH_HEIGHT, LINE_ADVANCE,
+    MAX_GLYPH_WIDTH,
+};
 
 /// One horizontal run of covered pixels in a viewport row.
 ///
@@ -466,18 +471,624 @@ fn snap_rect_extent(value: f64, path: &str) -> Result<u32, String> {
     Ok(floored as u32)
 }
 
-/// Render one validated v1 scene frame as straight RGBA8.
+#[derive(Clone)]
+struct GroupClip {
+    root_to_local: AffineTransform,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone)]
+struct RenderContext {
+    local_to_root: AffineTransform,
+    clips: Vec<GroupClip>,
+}
+
+impl RenderContext {
+    fn root() -> RenderContext {
+        RenderContext {
+            local_to_root: AffineTransform::IDENTITY,
+            clips: Vec::new(),
+        }
+    }
+
+    fn enter_group(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        transform: Option<&AffineTransform>,
+    ) -> Result<RenderContext, String> {
+        let translation = AffineTransform::translation(x, y)?;
+        let local_to_parent = match transform {
+            Some(transform) => transform.then(&translation)?,
+            None => translation,
+        };
+        let local_to_root = local_to_parent.then(&self.local_to_root)?;
+        let (root_to_local, width, height) = match local_to_root.inverse() {
+            Ok(inverse) => (inverse, width, height),
+            // Singular transforms collapse child area to a line or point. The
+            // pixel-center area sampler treats that as empty rather than
+            // failing an otherwise valid scene.
+            Err(_) => (AffineTransform::IDENTITY, 0.0, 0.0),
+        };
+        let mut clips = self.clips.clone();
+        clips.push(GroupClip {
+            root_to_local,
+            width,
+            height,
+        });
+        Ok(RenderContext {
+            local_to_root,
+            clips,
+        })
+    }
+}
+
+fn clips_contain(clips: &[GroupClip], x: f64, y: f64) -> bool {
+    clips.iter().all(|clip| {
+        let Ok((local_x, local_y)) = clip.root_to_local.transform_point(x, y) else {
+            return false;
+        };
+        local_x >= 0.0 && local_x < clip.width && local_y >= 0.0 && local_y < clip.height
+    })
+}
+
+fn target_bounds(frame: &Frame, origin_x: i32, origin_y: i32) -> Rect {
+    Rect {
+        x: origin_x,
+        y: origin_y,
+        width: frame.width(),
+        height: frame.height(),
+    }
+}
+
+fn composite_source_pixel(frame: &mut Frame, x: u32, y: u32, src: [u8; 4]) {
+    let width = frame.width() as usize;
+    let bytes = frame.bytes_mut();
+    let offset = (y as usize * width + x as usize) * 4;
+    let dst = [
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ];
+    bytes[offset..offset + 4].copy_from_slice(&blend::over(src, dst));
+}
+
+/// Rasterize one local shape through the current nested transform.
 ///
-/// The frame is initialized to the scene background, then rectangle nodes are
-/// painted in scene painter order with source-over composition. Animated `x`
-/// and `y` origins are sampled at the zero-based frame index and snapped by
-/// rounding down as required by the cross-lane contract. Animated `width` and
-/// `height` use the same floor-to-grid assumption because the v1 geometry
-/// contract stores integer end-exclusive rectangles; fractional coverage is
-/// outside this card's scope. Out-of-range frame indexes, malformed colors,
-/// non-finite geometry and values outside the integer rectangle representation
-/// are explicit errors naming their field path.
-pub fn render_frame(scene: &Scene, index: u32) -> Result<Frame, String> {
+/// Coverage is sampled at root pixel centers after inverse transformation.
+/// Conservative integer bounds limit the scan, while exact group-local clip
+/// tests prevent rotated conservative bounds from leaking paint outside a clip.
+fn render_leaf<F>(
+    frame: &mut Frame,
+    target_origin_x: i32,
+    target_origin_y: i32,
+    context: &RenderContext,
+    shape: FloatRect,
+    path: &str,
+    mut sample: F,
+) -> Result<(), String>
+where
+    F: FnMut(f64, f64) -> Option<[u8; 4]>,
+{
+    if shape.is_empty() {
+        return Ok(());
+    }
+    let root_to_local = match context.local_to_root.inverse() {
+        Ok(inverse) => inverse,
+        // A singular transform collapses the shape to a line or point. Such a
+        // shape has no positive-area pixel-center coverage in this lane.
+        Err(_) => return Ok(()),
+    };
+    let bounds = shape
+        .transformed_bounds(&context.local_to_root)
+        .map_err(|err| format!("{path}: transformed bounds: {err}"))?;
+    let target = target_bounds(frame, target_origin_x, target_origin_y);
+    let Some(visible) = bounds.intersection(&target) else {
+        return Ok(());
+    };
+
+    for y in i64::from(visible.y)..visible.end_y() {
+        for x in i64::from(visible.x)..visible.end_x() {
+            let root_x = x as f64 + 0.5;
+            let root_y = y as f64 + 0.5;
+            if !clips_contain(&context.clips, root_x, root_y) {
+                continue;
+            }
+            let (local_x, local_y) = root_to_local
+                .transform_point(root_x, root_y)
+                .map_err(|err| format!("{path}: inverse transform: {err}"))?;
+            let Some(src) = sample(local_x, local_y) else {
+                continue;
+            };
+            let target_x = u32::try_from(x - i64::from(target_origin_x))
+                .map_err(|_| format!("{path}: target x outside frame"))?;
+            let target_y = u32::try_from(y - i64::from(target_origin_y))
+                .map_err(|_| format!("{path}: target y outside frame"))?;
+            composite_source_pixel(frame, target_x, target_y, src);
+        }
+    }
+    Ok(())
+}
+
+fn scaled_frame_pixel(
+    source: &Frame,
+    x: f64,
+    y: f64,
+    output_width: u32,
+    output_height: u32,
+    local_x: f64,
+    local_y: f64,
+) -> Option<[u8; 4]> {
+    if output_width == 0 || output_height == 0 {
+        return None;
+    }
+    let width = f64::from(output_width);
+    let height = f64::from(output_height);
+    if local_x < x || local_y < y || local_x >= x + width || local_y >= y + height {
+        return None;
+    }
+    let source_x = ((local_x - x) / width * f64::from(source.width()))
+        .floor()
+        .min(f64::from(source.width() - 1)) as u32;
+    let source_y = ((local_y - y) / height * f64::from(source.height()))
+        .floor()
+        .min(f64::from(source.height() - 1)) as u32;
+    source
+        .pixel(source_x, source_y)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+}
+
+/// Aspect-fit without imposing frame-allocation axis limits on the scene-space
+/// destination box. Rasterization never allocates the box; only its visible
+/// intersection with the viewport is scanned.
+fn scene_aspect_fit(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> crate::image::Fit {
+    let source_width = u128::from(source_width);
+    let source_height = u128::from(source_height);
+    let target_width = u128::from(target_width);
+    let target_height = u128::from(target_height);
+    let (width, height) = if target_width * source_height <= target_height * source_width {
+        (
+            target_width,
+            (target_width * source_height / source_width).max(1),
+        )
+    } else {
+        (
+            (target_height * source_width / source_height).max(1),
+            target_height,
+        )
+    };
+    crate::image::Fit {
+        x: ((target_width - width) / 2) as u32,
+        y: ((target_height - height) / 2) as u32,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
+struct AssetResolver<'a> {
+    cache: Option<&'a mut ImageAssetCache>,
+}
+
+impl<'a> AssetResolver<'a> {
+    fn without_assets() -> AssetResolver<'a> {
+        AssetResolver { cache: None }
+    }
+
+    fn with_cache(cache: &'a mut ImageAssetCache) -> AssetResolver<'a> {
+        AssetResolver { cache: Some(cache) }
+    }
+
+    fn decode(&mut self, source: &str, path: &str) -> Result<std::sync::Arc<Frame>, String> {
+        let Some(cache) = self.cache.as_deref_mut() else {
+            return Err(format!(
+                "{path}: image rendering requires an ImageAssetCache; use render_frame_with_assets"
+            ));
+        };
+        cache
+            .decode_png_cached(source)
+            .map_err(|err| format!("{path}: {err}"))
+    }
+}
+
+fn animated_positive_extent(
+    base: f64,
+    keys: Option<&crate::scene::Keyframes>,
+    frame: u32,
+    path: &str,
+) -> Result<u32, String> {
+    let value = animated_value(base, keys, frame).map_err(|err| format!("{path}: {err}"))?;
+    snap_rect_extent(value, path)
+}
+
+struct PreparedText {
+    layout: crate::text::TextLayout,
+    x: f64,
+    y: f64,
+    size: f64,
+    fill: [u8; 4],
+}
+
+fn prepare_text(
+    node: &crate::scene::TextNode,
+    frame_index: u32,
+    path: &str,
+) -> Result<PreparedText, String> {
+    let x = animated_value(node.x, node.keys.get("x"), frame_index)
+        .map_err(|err| format!("{path}.x: {err}"))?;
+    let y = animated_value(node.y, node.keys.get("y"), frame_index)
+        .map_err(|err| format!("{path}.y: {err}"))?;
+    let size = animated_value(node.size, node.keys.get("size"), frame_index)
+        .map_err(|err| format!("{path}.size: {err}"))?;
+    if !size.is_finite() || size <= 0.0 {
+        return Err(format!(
+            "{path}.size: text size must be finite and positive"
+        ));
+    }
+    let explicit_width = match (node.width, node.keys.get("width")) {
+        (Some(width), keys) => Some(
+            animated_value(width, keys, frame_index)
+                .map_err(|err| format!("{path}.width: {err}"))?,
+        ),
+        (None, Some(keys)) => Some(
+            animated_value(0.0, Some(keys), frame_index)
+                .map_err(|err| format!("{path}.width: {err}"))?,
+        ),
+        (None, None) => None,
+    };
+    let wrap_width = explicit_width.map(|width| {
+        let unscaled = (width / size).floor().max(1.0);
+        if unscaled >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            unscaled as u32
+        }
+    });
+    let alignment = match node.align {
+        TextAlign::Left => TextAlignment::Left,
+        TextAlign::Center => TextAlignment::Center,
+        TextAlign::Right => TextAlignment::Right,
+    };
+    let layout = if explicit_width == Some(0.0) || node.text.is_empty() {
+        layout_text("", None, alignment).expect("empty unwrapped text layout cannot fail")
+    } else {
+        layout_text(&node.text, wrap_width, alignment)
+            .map_err(|err| format!("{path}.text: {err}"))?
+    };
+    let fill = color::parse_hex(&node.fill).map_err(|err| format!("{path}.fill: {err}"))?;
+    Ok(PreparedText {
+        layout,
+        x,
+        y,
+        size,
+        fill,
+    })
+}
+
+fn sample_prepared_text(text: &PreparedText, local_x: f64, local_y: f64) -> Option<[u8; 4]> {
+    let relative_x = local_x - text.x;
+    let relative_y = local_y - text.y;
+    if relative_x < 0.0 || relative_y < 0.0 {
+        return None;
+    }
+    let line_stride = f64::from(LINE_ADVANCE) * text.size;
+    if line_stride <= 0.0 {
+        return None;
+    }
+    let line_index = (relative_y / line_stride).floor();
+    if line_index < 0.0 || line_index >= text.layout.lines.len() as f64 {
+        return None;
+    }
+    let line_index = line_index as usize;
+    let line = &text.layout.lines[line_index];
+    let glyph_y = relative_y / text.size - line_index as f64 * f64::from(LINE_ADVANCE);
+    if glyph_y < 0.0 || glyph_y >= f64::from(GLYPH_HEIGHT) {
+        return None;
+    }
+    let row = glyph_y as usize;
+    let mut cursor = relative_x / text.size - f64::from(line.x_offset);
+    if cursor < 0.0 {
+        return None;
+    }
+    for value in line.text.chars() {
+        let metrics = glyph_metrics(value);
+        if cursor < f64::from(metrics.advance) {
+            if cursor < f64::from(metrics.width) {
+                let column = cursor as u32;
+                if column < MAX_GLYPH_WIDTH {
+                    let mask = 1u8 << (MAX_GLYPH_WIDTH - 1 - column);
+                    if glyph_bitmap(value)[row] & mask != 0 {
+                        return Some(text.fill);
+                    }
+                }
+            }
+            return None;
+        }
+        cursor -= f64::from(metrics.advance);
+    }
+    None
+}
+
+fn prepared_text_bounds(text: &PreparedText, path: &str) -> Result<FloatRect, String> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for line in &text.layout.lines {
+        if line.text.is_empty() {
+            continue;
+        }
+        let start = f64::from(line.x_offset) * text.size;
+        let end = start + f64::from(line.advance_width) * text.size;
+        min_x = min_x.min(start);
+        max_x = max_x.max(end);
+    }
+    if !min_x.is_finite() {
+        return FloatRect::new(text.x, text.y, 0.0, 0.0).map_err(|err| format!("{path}: {err}"));
+    }
+    let height = f64::from(text.layout.height) * text.size;
+    FloatRect::new(text.x + min_x, text.y, max_x - min_x, height)
+        .map_err(|err| format!("{path}: scaled text bounds: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_nodes(
+    nodes: &[Node],
+    frame: &mut Frame,
+    target_origin_x: i32,
+    target_origin_y: i32,
+    context: &RenderContext,
+    frame_index: u32,
+    path_prefix: &str,
+    assets: &mut AssetResolver,
+) -> Result<(), String> {
+    for (node_index, node) in nodes.iter().enumerate() {
+        let base_path = format!("{path_prefix}[{node_index}]");
+        match node {
+            Node::Rect(rect_node) => {
+                let x = animated_origin(rect_node.x, rect_node.keys.get("x"), frame_index)
+                    .map_err(|err| format!("{base_path}.x: {err}"))?;
+                let y = animated_origin(rect_node.y, rect_node.keys.get("y"), frame_index)
+                    .map_err(|err| format!("{base_path}.y: {err}"))?;
+                let width = animated_positive_extent(
+                    rect_node.width,
+                    rect_node.keys.get("width"),
+                    frame_index,
+                    &format!("{base_path}.width"),
+                )?;
+                let height = animated_positive_extent(
+                    rect_node.height,
+                    rect_node.keys.get("height"),
+                    frame_index,
+                    &format!("{base_path}.height"),
+                )?;
+                let fill = color::parse_hex(&rect_node.fill)
+                    .map_err(|err| format!("{base_path}.fill: {err}"))?;
+                let shape = FloatRect::new(
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(width),
+                    f64::from(height),
+                )
+                .map_err(|err| format!("{base_path}: {err}"))?;
+                render_leaf(
+                    frame,
+                    target_origin_x,
+                    target_origin_y,
+                    context,
+                    shape,
+                    &base_path,
+                    move |local_x, local_y| {
+                        (local_x >= f64::from(x)
+                            && local_x < f64::from(x) + f64::from(width)
+                            && local_y >= f64::from(y)
+                            && local_y < f64::from(y) + f64::from(height))
+                        .then_some(fill)
+                    },
+                )?;
+            }
+            Node::Circle(circle_node) => {
+                let center_x =
+                    animated_value(circle_node.x, circle_node.keys.get("x"), frame_index)
+                        .map_err(|err| format!("{base_path}.x: {err}"))?;
+                let center_y =
+                    animated_value(circle_node.y, circle_node.keys.get("y"), frame_index)
+                        .map_err(|err| format!("{base_path}.y: {err}"))?;
+                let radius = animated_value(
+                    circle_node.radius,
+                    circle_node.keys.get("radius"),
+                    frame_index,
+                )
+                .map_err(|err| format!("{base_path}.radius: {err}"))?;
+                if !center_x.is_finite() || !center_y.is_finite() || !radius.is_finite() {
+                    return Err(format!("{base_path}: circle geometry must be finite"));
+                }
+                if radius < 0.0 {
+                    return Err(format!(
+                        "{base_path}.radius: circle radius must be non-negative"
+                    ));
+                }
+                let fill = color::parse_hex(&circle_node.fill)
+                    .map_err(|err| format!("{base_path}.fill: {err}"))?;
+                let shape = FloatRect::new(
+                    center_x - radius,
+                    center_y - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                )
+                .map_err(|err| format!("{base_path}: {err}"))?;
+                let radius_squared = radius * radius;
+                if !radius_squared.is_finite() {
+                    return Err(format!("{base_path}.radius: circle radius is too large"));
+                }
+                render_leaf(
+                    frame,
+                    target_origin_x,
+                    target_origin_y,
+                    context,
+                    shape,
+                    &base_path,
+                    move |local_x, local_y| {
+                        let dx = local_x - center_x;
+                        let dy = local_y - center_y;
+                        (dx * dx + dy * dy <= radius_squared).then_some(fill)
+                    },
+                )?;
+            }
+            Node::Image(image_node) => {
+                let x = animated_value(image_node.x, image_node.keys.get("x"), frame_index)
+                    .map_err(|err| format!("{base_path}.x: {err}"))?;
+                let y = animated_value(image_node.y, image_node.keys.get("y"), frame_index)
+                    .map_err(|err| format!("{base_path}.y: {err}"))?;
+                let width = animated_positive_extent(
+                    image_node.width,
+                    image_node.keys.get("width"),
+                    frame_index,
+                    &format!("{base_path}.width"),
+                )?;
+                let height = animated_positive_extent(
+                    image_node.height,
+                    image_node.keys.get("height"),
+                    frame_index,
+                    &format!("{base_path}.height"),
+                )?;
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let source = assets.decode(&image_node.source, &format!("{base_path}.source"))?;
+                let fit = scene_aspect_fit(source.width(), source.height(), width, height);
+                let fit_x = x + f64::from(fit.x);
+                let fit_y = y + f64::from(fit.y);
+                let shape =
+                    FloatRect::new(fit_x, fit_y, f64::from(fit.width), f64::from(fit.height))
+                        .map_err(|err| format!("{base_path}: {err}"))?;
+                render_leaf(
+                    frame,
+                    target_origin_x,
+                    target_origin_y,
+                    context,
+                    shape,
+                    &base_path,
+                    move |local_x, local_y| {
+                        scaled_frame_pixel(
+                            &source, fit_x, fit_y, fit.width, fit.height, local_x, local_y,
+                        )
+                    },
+                )?;
+            }
+            Node::Text(text_node) => {
+                let text = prepare_text(text_node, frame_index, &base_path)?;
+                let shape = prepared_text_bounds(&text, &base_path)?;
+                render_leaf(
+                    frame,
+                    target_origin_x,
+                    target_origin_y,
+                    context,
+                    shape,
+                    &base_path,
+                    move |local_x, local_y| sample_prepared_text(&text, local_x, local_y),
+                )?;
+            }
+            Node::Group(group) => {
+                let x = animated_value(group.x, group.keys.get("x"), frame_index)
+                    .map_err(|err| format!("{base_path}.x: {err}"))?;
+                let y = animated_value(group.y, group.keys.get("y"), frame_index)
+                    .map_err(|err| format!("{base_path}.y: {err}"))?;
+                let width = animated_value(group.width, group.keys.get("width"), frame_index)
+                    .map_err(|err| format!("{base_path}.width: {err}"))?;
+                let height = animated_value(group.height, group.keys.get("height"), frame_index)
+                    .map_err(|err| format!("{base_path}.height: {err}"))?;
+                let opacity = animated_value(group.opacity, group.keys.get("opacity"), frame_index)
+                    .map_err(|err| format!("{base_path}.opacity: {err}"))?;
+                if !(0.0..=1.0).contains(&opacity) {
+                    return Err(format!("{base_path}.opacity: opacity must be in 0..=1"));
+                }
+                let child_context = context
+                    .enter_group(x, y, width, height, group.transform.as_ref())
+                    .map_err(|err| format!("{base_path}: {err}"))?;
+                let time = GroupTimeTransform::new(
+                    group.offset,
+                    group.repeat.map(|repeat| {
+                        RepeatRange::new(repeat.start, repeat.end)
+                            .expect("scene validation rejects invalid repeat ranges")
+                    }),
+                );
+                let Some(child_frame) = time
+                    .local_frame(frame_index)
+                    .map_err(|err| format!("{base_path}.offset: {err}"))?
+                else {
+                    continue;
+                };
+                let mode = match group.blend {
+                    GroupBlendMode::SourceOver => blend::BlendMode::SourceOver,
+                    GroupBlendMode::Multiply => blend::BlendMode::Multiply,
+                };
+                let opacity_byte = (opacity * 255.0).round() as u8;
+                let clip_shape = FloatRect::new(0.0, 0.0, width, height)
+                    .map_err(|err| format!("{base_path}: {err}"))?;
+                let bounds = clip_shape
+                    .transformed_bounds(&child_context.local_to_root)
+                    .map_err(|err| format!("{base_path}: transformed group clip: {err}"))?;
+                let target = target_bounds(frame, target_origin_x, target_origin_y);
+                let Some(visible) = bounds.intersection(&target) else {
+                    continue;
+                };
+                let mut scratch = Frame::new(visible.width, visible.height)?;
+                render_nodes(
+                    &group.children,
+                    &mut scratch,
+                    visible.x,
+                    visible.y,
+                    &child_context,
+                    child_frame,
+                    &format!("{base_path}.children"),
+                    assets,
+                )?;
+
+                let scratch_row_len = scratch.width() as usize * 4;
+                let target_row_len = frame.width() as usize * 4;
+                let destination_x = visible.x - target_origin_x;
+                for source_y in 0..scratch.height() {
+                    let destination_y = visible.y + source_y as i32 - target_origin_y;
+                    if destination_y < 0 || destination_y >= frame.height() as i32 {
+                        continue;
+                    }
+                    let source_start = source_y as usize * scratch_row_len;
+                    let source_end = source_start + scratch_row_len;
+                    let destination_start = destination_y as usize * target_row_len;
+                    let destination_end = destination_start + target_row_len;
+                    let (source_bytes, destination_bytes) = {
+                        let source_bytes = &scratch.bytes()[source_start..source_end];
+                        let destination_bytes =
+                            &mut frame.bytes_mut()[destination_start..destination_end];
+                        (source_bytes, destination_bytes)
+                    };
+                    blend::composite_row_mode_clipped(
+                        destination_bytes,
+                        destination_x,
+                        source_bytes,
+                        opacity_byte,
+                        mode,
+                    )
+                    .map_err(|err| format!("{base_path}: group composition: {err}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_frame_inner(
+    scene: &Scene,
+    index: u32,
+    assets: &mut AssetResolver,
+) -> Result<Frame, String> {
     let clock = motion::FrameClock::new(scene.fps, scene.frames)
         .map_err(|err| format!("scene timing: {err}"))?;
     clock
@@ -490,50 +1101,46 @@ pub fn render_frame(scene: &Scene, index: u32) -> Result<Frame, String> {
     for pixel in frame.bytes_mut().as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&background);
     }
-
-    for (node_index, node) in scene.nodes.iter().enumerate() {
-        let base_path = format!("nodes[{node_index}]");
-        let rect_node = node.as_rect().ok_or_else(|| {
-            format!(
-                "{base_path}.kind: unsupported node kind {:?} for rectangle rasterization",
-                node.kind()
-            )
-        })?;
-        let x = animated_origin(rect_node.x, rect_node.keys.get("x"), index)
-            .map_err(|err| format!("{base_path}.x: {err}"))?;
-        let y = animated_origin(rect_node.y, rect_node.keys.get("y"), index)
-            .map_err(|err| format!("{base_path}.y: {err}"))?;
-        let width_value = animated_value(rect_node.width, rect_node.keys.get("width"), index)
-            .map_err(|err| format!("{base_path}.width: {err}"))?;
-        let height_value = animated_value(rect_node.height, rect_node.keys.get("height"), index)
-            .map_err(|err| format!("{base_path}.height: {err}"))?;
-        let width = snap_rect_extent(width_value, &format!("{base_path}.width"))?;
-        let height = snap_rect_extent(height_value, &format!("{base_path}.height"))?;
-        let fill =
-            color::parse_hex(&rect_node.fill).map_err(|err| format!("{base_path}.fill: {err}"))?;
-
-        let rect = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let spans = rectangle_spans(rect, scene.width, scene.height)?;
-        let frame_width = frame.width() as usize;
-        let bytes = frame.bytes_mut();
-        for span in spans {
-            for x in span.x_start..span.x_end {
-                let offset = (span.y as usize * frame_width + x as usize) * 4;
-                let dst = [
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ];
-                bytes[offset..offset + 4].copy_from_slice(&blend::over(fill, dst));
-            }
-        }
-    }
-
+    render_nodes(
+        &scene.nodes,
+        &mut frame,
+        0,
+        0,
+        &RenderContext::root(),
+        index,
+        "nodes",
+        assets,
+    )?;
     Ok(frame)
+}
+
+/// Render one validated v1 scene frame as straight RGBA8.
+///
+/// The frame is initialized to the scene background, then nodes are painted in
+/// scene painter order with source-over composition. Groups compose their
+/// children recursively through affine transforms and exact nested clips;
+/// positive time offsets keep a branch inactive until its group-local clock
+/// starts. Rectangle geometry keeps the contract's floor-to-grid snapping.
+/// Pixel centers are inverse-transformed for circles, images and text so
+/// nested affine transforms affect every node kind consistently.
+///
+/// Image nodes require an explicit project asset cache; use
+/// [`render_frame_with_assets`] for scenes containing them. Out-of-range frame
+/// indexes, malformed colors, non-finite geometry and values outside the
+/// integer rectangle representation are explicit errors naming their field path.
+pub fn render_frame(scene: &Scene, index: u32) -> Result<Frame, String> {
+    render_frame_inner(scene, index, &mut AssetResolver::without_assets())
+}
+
+/// Render one frame with a project image asset cache for sprite nodes.
+///
+/// The cache owns path validation, canonicalization, PNG decoding and reuse.
+/// This entry point otherwise follows exactly the same painter-order,
+/// clipping and group-time semantics as [`render_frame`].
+pub fn render_frame_with_assets(
+    scene: &Scene,
+    index: u32,
+    assets: &mut ImageAssetCache,
+) -> Result<Frame, String> {
+    render_frame_inner(scene, index, &mut AssetResolver::with_cache(assets))
 }
