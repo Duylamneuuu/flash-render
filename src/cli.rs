@@ -561,12 +561,10 @@ fn write_png_frame(frame: &crate::canvas::Frame, output: &Path) -> Result<(), St
         {
             Ok(file) => {
                 let result = write_png_encoded(frame, file).and_then(|()| {
-                    fs::rename(&staged, output)
-                        .map_err(|error| format!("publish rename failed: {error}"))
+                    fs::hard_link(&staged, output)
+                        .map_err(|error| format!("publish link failed: {error}"))
                 });
-                if result.is_err() {
-                    let _ = fs::remove_file(&staged);
-                }
+                let _ = fs::remove_file(&staged);
                 return result;
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
