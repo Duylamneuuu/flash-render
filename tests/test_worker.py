@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,8 @@ class Worker(unittest.TestCase):
     def test_lease(self):
         cards = worker.read_plan(ROOT / "plan/tasks.txt")
         refs = {"1-text": ("sha", 1, "[blocked]"), "1-color": ("sha", 2, "wip")}
-        s = worker.state(cards, {".flash/done/1-motion", ".flash/hold/1-bench"}, refs, 20000)
+        with patch.object(worker, "git", return_value=""):
+            s = worker.state(cards, {".flash/done/1-motion", ".flash/hold/1-bench"}, refs, 20000)
         for k, v in {"1-text":"blocked","1-color":"recover","1-motion":"done",
                      "2-motion":"ready","2-color":"waiting","1-bench":"held"}.items():
             self.assertEqual(s[k], v)
@@ -57,7 +59,10 @@ class Worker(unittest.TestCase):
             self.assertTrue(all(k.startswith("1-") for k in keys))
             self.assertIn("IDLE",call("base","claim"))
             call(0,"heartbeat")
+            env["GIT_COMMITTER_DATE"]="2020-01-01T00:00:00Z"
             call(0,"finish")
+            del env["GIT_COMMITTER_DATE"]
+            self.assertEqual(json.loads(call("base","status"))[keys[0]], "review")
             self.assertIn("IDLE",call("base","claim"))
             run(base,"git","fetch","origin")
             run(base,"git","merge","--ff-only","origin/flash/"+keys[0])
