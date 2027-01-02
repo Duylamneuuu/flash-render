@@ -81,3 +81,34 @@ fn painter_order_composites_transparent_rectangles_source_over() {
     assert_eq!(pixel(&frame, 2, 0), [0, 0, 255, 255]);
     assert_eq!(pixel(&frame, 3, 0), [0, 0, 255, 255]);
 }
+
+#[test]
+fn fractional_keyframes_floor_the_exact_interpolated_origin() {
+    let input = r##"{
+      "version":1,"width":3,"height":1,"fps":24,"frames":7,"background":"#0E1420",
+      "nodes":[
+        {"id":"moving","kind":"rect","x":0,"y":0,"width":1,"height":1,"fill":"#FFA826",
+         "keys":{"x":[[0,-19.9],[6,21.9]]}}
+      ]
+    }"##;
+    let scene = parse(input).unwrap();
+    let frame = render_frame(&scene, 3).unwrap();
+    assert_eq!(pixel(&frame, 0, 0), BACKGROUND);
+    assert_eq!(pixel(&frame, 1, 0), SUN);
+    assert_eq!(pixel(&frame, 2, 0), BACKGROUND);
+}
+
+#[test]
+fn genuinely_subinteger_fractional_origins_remain_on_the_lower_pixel() {
+    let input = r##"{
+      "version":1,"width":3,"height":1,"fps":24,"frames":7,"background":"#0E1420",
+      "nodes":[
+        {"id":"moving","kind":"rect","x":0,"y":0,"width":1,"height":1,"fill":"#FFA826",
+         "keys":{"x":[[0,0.0],[6,1.9999999998]]}}
+      ]
+    }"##;
+    let scene = parse(input).unwrap();
+    let frame = render_frame(&scene, 3).unwrap();
+    assert_eq!(pixel(&frame, 0, 0), SUN);
+    assert_eq!(pixel(&frame, 1, 0), BACKGROUND);
+}
