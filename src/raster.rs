@@ -1086,6 +1086,60 @@ fn render_nodes(
     Ok(())
 }
 
+/// Compose same-size frames into a row-major contact sheet.
+///
+/// Input frame order is the cell order, filling each row from left to right.
+/// When the final row is partial its unused cells remain transparent black.
+/// `columns` must be nonzero, at least one frame is required and every frame
+/// must have the same nonzero dimensions. Output dimensions are checked before
+/// allocation and use the canvas lane's axis and pixel limits.
+pub fn contact_sheet(frames: &[Frame], columns: u32) -> Result<Frame, String> {
+    if frames.is_empty() {
+        return Err("contact sheet requires at least one frame".to_string());
+    }
+    if columns == 0 {
+        return Err("contact sheet columns must be positive".to_string());
+    }
+    let cell_width = frames[0].width();
+    let cell_height = frames[0].height();
+    if cell_width == 0 || cell_height == 0 {
+        return Err("contact sheet cells must have nonzero dimensions".to_string());
+    }
+    for (index, frame) in frames.iter().enumerate().skip(1) {
+        if frame.width() != cell_width || frame.height() != cell_height {
+            return Err(format!(
+                "contact sheet frame {index} dimensions differ from the first frame"
+            ));
+        }
+    }
+
+    let columns64 = u64::from(columns);
+    let rows = (frames.len() as u64).div_ceil(columns64);
+    let width = columns64 * u64::from(cell_width);
+    let height = rows * u64::from(cell_height);
+    if width > u64::from(u32::MAX) || height > u64::from(u32::MAX) {
+        return Err("contact sheet dimensions overflow u32".to_string());
+    }
+    let mut sheet = Frame::new(width as u32, height as u32)
+        .map_err(|err| format!("contact sheet dimensions: {err}"))?;
+
+    let cell_width_usize = cell_width as usize;
+    let cell_height_usize = cell_height as usize;
+    let sheet_width_usize = sheet.width() as usize;
+    let cell_row_len = cell_width_usize * 4;
+    for (index, source) in frames.iter().enumerate() {
+        let cell_x = (index as u64 % columns64) as usize * cell_width_usize;
+        let cell_y = (index as u64 / columns64) as usize * cell_height_usize;
+        for row in 0..cell_height_usize {
+            let source_start = row * cell_row_len;
+            let destination_start = ((cell_y + row) * sheet_width_usize + cell_x) * 4;
+            sheet.bytes_mut()[destination_start..destination_start + cell_row_len]
+                .copy_from_slice(&source.bytes()[source_start..source_start + cell_row_len]);
+        }
+    }
+    Ok(sheet)
+}
+
 fn node_is_time_independent(node: &Node) -> bool {
     match node {
         Node::Rect(node) => node.keys.is_empty(),
